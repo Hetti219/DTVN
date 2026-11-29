@@ -525,6 +525,55 @@ func TestConcurrentRouting(t *testing.T) {
 	})
 }
 
+// TestRouteGossipMessage verifies that GOSSIP envelopes reach the gossip
+// handler. The outer envelope is intentionally unsigned: relays cannot re-sign
+// the origin's message, so authenticity is carried by the signed payload
+// inside the GossipMessage (verified by the application handler).
+func TestRouteGossipMessage(t *testing.T) {
+	_, pub, err := crypto.GenerateKeyPair(crypto.Ed25519, 2048)
+	require.NoError(t, err)
+	senderID, err := peer.IDFromPublicKey(pub)
+	require.NoError(t, err)
+
+	router := NewMessageRouter()
+
+	var gotPayload []byte
+	var gotSender peer.ID
+	router.RegisterGossipHandler(func(payload []byte, sender peer.ID) error {
+		gotPayload = payload
+		gotSender = sender
+		return nil
+	})
+
+	gossipPayload := []byte("gossip-payload")
+	data, err := proto.Marshal(&pb.ValidatorMessage{
+		Type:    pb.ValidatorMessage_GOSSIP,
+		Payload: gossipPayload,
+	})
+	require.NoError(t, err)
+
+	err = router.RouteMessage(data, senderID)
+	require.NoError(t, err)
+	assert.Equal(t, gossipPayload, gotPayload)
+	assert.Equal(t, senderID, gotSender)
+}
+
+// TestRouteGossipWithoutHandler verifies the routing error when the
+// application forgot to register a gossip handler.
+func TestRouteGossipWithoutHandler(t *testing.T) {
+	router := NewMessageRouter()
+
+	data, err := proto.Marshal(&pb.ValidatorMessage{
+		Type:    pb.ValidatorMessage_GOSSIP,
+		Payload: []byte("gossip-payload"),
+	})
+	require.NoError(t, err)
+
+	err = router.RouteMessage(data, peer.ID("peer-A"))
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "no gossip handler registered")
+}
+
 // TestRouteMessageRejectsBadSignature verifies that votes without a valid
 // signature never reach a handler.
 func TestRouteMessageRejectsBadSignature(t *testing.T) {

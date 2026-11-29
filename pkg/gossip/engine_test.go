@@ -10,7 +10,25 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/Hetti219/DTVN/proto"
 )
+
+// setupGossipTest builds a gossip engine wired to a mock peer manager.
+func setupGossipTest(t *testing.T) (*GossipEngine, *MockPeerManager) {
+	t.Helper()
+
+	engine, err := NewGossipEngine(context.Background(), &Config{
+		NodeID: "test-node",
+		Fanout: 3,
+	}, NewMockPeerManager())
+	require.NoError(t, err)
+	t.Cleanup(func() { engine.Close() })
+
+	peerMgr := engine.peers.(*MockPeerManager)
+	return engine, peerMgr
+}
 
 // MockPeerManager implements PeerManager for testing
 type MockPeerManager struct {
@@ -640,6 +658,113 @@ func TestEngineClose(t *testing.T) {
 			t.Error("Context was not cancelled on Close()")
 		}
 	})
+}
+
+// TestReceivePayloadPropagatesToHandler verifies that a raw payload arriving
+// from the router reaches the registered gossip handlers.
+func TestReceivePayloadPropagatesToHandler(t *testing.T) {
+	engine, _ := setupGossipTest(t)
+
+	var got []byte
+	engine.RegisterHandler(func(msg *Message) error {
+		got = msg.Payload
+		return nil
+	})
+
+	err := engine.ReceivePayload([]byte("hello"), "peer-A")
+	require.NoError(t, err)
+
+	assert.Equal(t, []byte("hello"), got,
+		"received gossip payloads must reach the registered handler")
+}
+
+// TestReceivePayloadPreservesEnvelopeMetadata verifies that a wire-format
+// GossipMessage keeps its ID, TTL and seen list when entering the engine.
+func TestReceivePayloadPreservesEnvelopeMetadata(t *testing.T) {
+	engine, _ := setupGossipTest(t)
+
+	var received *Message
+	engine.RegisterHandler(func(msg *Message) error {
+		received = msg
+		return nil
+	})
+
+	wire, err := proto.Marshal(&pb.GossipMessage{
+		MessageId: "msg-1",
+		Payload:   []byte("inner-payload"),
+		Ttl:       3,
+		SeenBy:    []string{"node-a"},
+		Timestamp: 123,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, engine.ReceivePayload(wire, "peer-A"))
+
+	require.NotNil(t, received)
+	assert.Equal(t, "msg-1", received.ID)
+	assert.Equal(t, []byte("inner-payload"), received.Payload)
+	assert.Equal(t, int32(2), received.TTL, "receiving must decrement the TTL")
+	assert.Contains(t, received.SeenBy, "node-a")
+	assert.Contains(t, received.SeenBy, "test-node")
+}
+
+// TestDisseminateWrapsGossipEnvelope verifies that outbound gossip is sent as
+// a ValidatorMessage GOSSIP envelope containing a GossipMessage, so receivers
+// can route it without confusing it for a bare application message.
+func TestDisseminateWrapsGossipEnvelope(t *testing.T) {
+	engine, peerMgr := setupGossipTest(t)
+
+	target := createTestPeerID(t)
+	peerMgr.AddPeer(target)
+
+	engine.Start()
+	require.NoError(t, engine.Publish([]byte("app-payload")))
+
+	require.Eventually(t, func() bool {
+		peerMgr.mu.Lock()
+		defer peerMgr.mu.Unlock()
+		return peerMgr.messages[target] != nil
+	}, time.Second, 10*time.Millisecond, "gossip must send to the joined peer")
+
+	peerMgr.mu.Lock()
+	sent := peerMgr.messages[target]
+	peerMgr.mu.Unlock()
+
+	envelope := &pb.ValidatorMessage{}
+	require.NoError(t, proto.Unmarshal(sent, envelope))
+	assert.Equal(t, pb.ValidatorMessage_GOSSIP, envelope.Type)
+
+	gm := &pb.GossipMessage{}
+	require.NoError(t, proto.Unmarshal(envelope.Payload, gm))
+	assert.Equal(t, []byte("app-payload"), gm.Payload)
+	assert.Equal(t, generateMessageID([]byte("app-payload")), gm.MessageId)
+	assert.Equal(t, int32(DefaultTTL), gm.Ttl)
+}
+
+// TestFanoutAccessIsRaceFree exercises concurrent dissemination and fanout
+// updates; run with -race.
+func TestFanoutAccessIsRaceFree(t *testing.T) {
+	engine, peerMgr := setupGossipTest(t)
+	peerMgr.AddPeer(createTestPeerID(t))
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			engine.disseminateMessage(&Message{ID: "m", Payload: []byte("x"), TTL: 3})
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			engine.setFanout(i % 10)
+		}
+	}()
+
+	wg.Wait()
 }
 
 // TestConcurrentOperations tests thread safety
