@@ -9,6 +9,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Hetti219/DTVN/internal/crypto"
+	pb "github.com/Hetti219/DTVN/proto"
+	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 // State represents the PBFT state
@@ -53,6 +57,7 @@ type PBFTNode struct {
 	checkpointVotes      map[int64]map[string]*Checkpoint
 	lastStableCheckpoint int64
 	viewChangeLog        map[int64]map[string]*ViewChangeMsg
+	peerByNodeID         map[string]peer.ID
 
 	// Tracks whether this non-primary node has a pending client request
 	// that the primary hasn't started consensus for. Enables view change
@@ -63,6 +68,9 @@ type PBFTNode struct {
 	// Maps request ID to callback function
 	requestCallbacks map[string]ConsensusCallback
 	callbackMu       sync.Mutex
+
+	// identity signs every outbound consensus message
+	identity *crypto.Identity
 
 	// State replicator - called after consensus commits to ensure reliable state propagation
 	// This provides reliable delivery beyond probabilistic gossip
@@ -75,6 +83,10 @@ type PrepareMsg struct {
 	Sequence int64
 	Digest   string
 	NodeID   string
+	// SenderPeer is the libp2p peer that delivered this vote. It is transport
+	// metadata, never serialized: it binds the vote to the authenticated
+	// transport peer that carried it.
+	SenderPeer peer.ID
 }
 
 // GetView returns the view number
@@ -93,6 +105,10 @@ type CommitMsg struct {
 	Sequence int64
 	Digest   string
 	NodeID   string
+	// SenderPeer is the libp2p peer that delivered this vote. It is transport
+	// metadata, never serialized: it binds the vote to the authenticated
+	// transport peer that carried it.
+	SenderPeer peer.ID
 }
 
 // GetView returns the view number
@@ -111,6 +127,11 @@ type PrePrepareMsg struct {
 	Sequence int64
 	Digest   string
 	Request  *Request
+	// SenderID is the node ID the proposer claimed in the message envelope.
+	// SenderPeer is the libp2p peer that delivered the proposal. Both are
+	// transport metadata, never serialized.
+	SenderID   string
+	SenderPeer peer.ID
 }
 
 // GetView returns the view number
@@ -130,7 +151,7 @@ type Request struct {
 	Operation string
 	Data      []byte
 	Timestamp int64
-	NodeID    string // Originating node ID, carried through consensus via ClientSignature proto field
+	NodeID    string // Originating node ID, carried through consensus via the Request node_id field
 }
 
 // Checkpoint represents a state checkpoint
@@ -179,6 +200,10 @@ type Config struct {
 	TotalNodes  int
 	IsPrimary   bool
 	ViewTimeout time.Duration
+	// Identity is the node's consensus signing identity. All outbound PBFT
+	// messages are signed with it. If nil, an ephemeral identity is
+	// generated (used by tests; production passes the persisted identity).
+	Identity *crypto.Identity
 }
 
 // NewPBFTNode creates a new PBFT node
@@ -192,6 +217,20 @@ func NewPBFTNode(ctx context.Context, cfg *Config, broadcaster MessageBroadcaste
 	if viewTimeout == 0 {
 		// Default to 15 seconds to allow sufficient time for PBFT three-phase commit across network latency.
 		viewTimeout = 15 * time.Second
+	}
+
+	identity := cfg.Identity
+	if identity == nil {
+		kp, err := crypto.GenerateKeyPair()
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("failed to generate ephemeral consensus identity: %w", err)
+		}
+		identity = &crypto.Identity{
+			NodeID:     cfg.NodeID,
+			PrivateKey: kp.PrivateKey,
+			PublicKey:  kp.PublicKey,
+		}
 	}
 
 	node := &PBFTNode{
@@ -216,6 +255,8 @@ func NewPBFTNode(ctx context.Context, cfg *Config, broadcaster MessageBroadcaste
 		checkpointVotes:  make(map[int64]map[string]*Checkpoint),
 		viewChangeLog:    make(map[int64]map[string]*ViewChangeMsg),
 		requestCallbacks: make(map[string]ConsensusCallback),
+		peerByNodeID:     make(map[string]peer.ID),
+		identity:         identity,
 	}
 
 	return node, nil
@@ -278,12 +319,15 @@ func (n *PBFTNode) ProposeRequest(req *Request) error {
 
 	fmt.Printf("PBFT: Created PRE-PREPARE for seq %d, view %d\n", seq, n.view)
 
-	// Create PRE-PREPARE message
+	// Create PRE-PREPARE message. The proposer stamps its own identity here;
+	// remote proposers are stamped by HandleNetworkMessage from the verified
+	// envelope instead.
 	prePrepare := &PrePrepareMsg{
 		View:     n.view,
 		Sequence: seq,
 		Digest:   digest,
 		Request:  req,
+		SenderID: n.nodeID,
 	}
 
 	// Unlock before serialization and broadcasting
@@ -295,7 +339,7 @@ func (n *PBFTNode) ProposeRequest(req *Request) error {
 		fmt.Printf("Failed to serialize PRE-PREPARE: %v\n", err)
 		return err
 	}
-	data, err := SerializePBFTMessage(0, payload, n.nodeID) // 0 = PRE_PREPARE type
+	data, err := SignMessage(n.identity, pb.ValidatorMessage_PRE_PREPARE, payload, time.Now().UnixNano())
 	if err != nil {
 		fmt.Printf("Failed to wrap PRE-PREPARE message: %v\n", err)
 		return err
@@ -333,6 +377,19 @@ func (n *PBFTNode) handlePrePrepare(msg *PrePrepareMsg) error {
 		return fmt.Errorf("digest mismatch")
 	}
 
+	// Only the elected primary for this view may propose. The SenderID comes
+	// from the verified envelope (set by HandleNetworkMessage), so it cannot
+	// be spoofed without the proposer's private key.
+	// NOTE: the expected primary is computed inline because GetPrimary takes
+	// a read lock and this function already holds the write lock.
+	expectedPrimary := fmt.Sprintf("node%d", n.view%int64(n.totalNodes))
+	if msg.SenderID != expectedPrimary {
+		return fmt.Errorf("PRE-PREPARE from %s but primary for view %d is %s", msg.SenderID, n.view, expectedPrimary)
+	}
+	if err := n.recordVote(msg.SenderID, msg.SenderPeer); err != nil {
+		return err
+	}
+
 	// Store request - this makes the request available for consensus execution.
 
 	n.requestLog[msg.Sequence] = msg.Request
@@ -365,7 +422,7 @@ func (n *PBFTNode) handlePrePrepare(msg *PrePrepareMsg) error {
 		fmt.Printf("Failed to serialize PREPARE: %v\n", err)
 		return err
 	}
-	data, err := SerializePBFTMessage(1, payload, n.nodeID) // 1 = PREPARE type
+	data, err := SignMessage(n.identity, pb.ValidatorMessage_PREPARE, payload, time.Now().UnixNano())
 	if err != nil {
 		fmt.Printf("Failed to wrap PREPARE message: %v\n", err)
 		return err
@@ -382,15 +439,42 @@ func (n *PBFTNode) handlePrePrepare(msg *PrePrepareMsg) error {
 
 	// Check if we already have prepare quorum (important for single-node case
 	// and for catching PREPAREs that arrived before this PRE-PREPARE)
-	if n.checkPrepareQuorum(msg.Sequence) {
+	if n.checkPrepareQuorum(msg.Sequence, msg.Digest) {
 		return n.moveToCommitPhase(msg.Sequence, msg.Digest)
 	}
 
 	// Also check if COMMITs arrived early (before PRE-PREPARE) and we already have commit quorum.
-	if n.checkCommitQuorum(msg.Sequence) {
+	if n.checkCommitQuorum(msg.Sequence, msg.Digest) {
 		return n.executeRequest(msg.Sequence)
 	}
 
+	return nil
+}
+
+// recordVote authenticates a vote against the transport peer that delivered
+// it. It returns an error when the vote must not be counted.
+//
+// The caller must hold n.mu: the binding map is read and updated here, and
+// all callers already hold the write lock. Unknown node IDs are bound to the
+// delivering peer on first sight (trust-on-first-use — there is no PKI yet,
+// so no roster exists to pre-populate the map); later mismatches are rejected.
+func (n *PBFTNode) recordVote(nodeID string, sender peer.ID) error {
+	if nodeID == "" {
+		return fmt.Errorf("vote has no node ID")
+	}
+	if nodeID == n.nodeID {
+		return nil // locally generated votes never cross the transport
+	}
+	if sender == "" {
+		return fmt.Errorf("vote from %s has no transport peer", nodeID)
+	}
+	if expected, ok := n.peerByNodeID[nodeID]; ok {
+		if expected != sender {
+			return fmt.Errorf("vote from %s arrived via unexpected peer %s (expected %s)", nodeID, sender, expected)
+		}
+		return nil
+	}
+	n.peerByNodeID[nodeID] = sender
 	return nil
 }
 
@@ -402,6 +486,11 @@ func (n *PBFTNode) HandlePrepare(msg *PrepareMsg) error {
 	// Validate view
 	if msg.View != n.view {
 		return fmt.Errorf("view mismatch")
+	}
+
+	// The vote only counts when it arrives via the peer bound to the voter.
+	if err := n.recordVote(msg.NodeID, msg.SenderPeer); err != nil {
+		return err
 	}
 
 	// Store PREPARE message
@@ -421,7 +510,7 @@ func (n *PBFTNode) HandlePrepare(msg *PrepareMsg) error {
 		n.nodeID, msg.NodeID, msg.Sequence, current, required)
 
 	// Check if we have quorum (2f+1 PREPARE messages)
-	if n.checkPrepareQuorum(msg.Sequence) {
+	if n.checkPrepareQuorum(msg.Sequence, msg.Digest) {
 		// Only advance to COMMIT phase if PRE-PREPARE has been processed
 		// (request exists in requestLog). If PREPAREs arrive before PRE-PREPARE
 		// due to network reordering, we store them and the quorum check will
@@ -446,6 +535,11 @@ func (n *PBFTNode) HandleCommit(msg *CommitMsg) error {
 		return fmt.Errorf("view mismatch")
 	}
 
+	// The vote only counts when it arrives via the peer bound to the voter.
+	if err := n.recordVote(msg.NodeID, msg.SenderPeer); err != nil {
+		return err
+	}
+
 	// Store COMMIT message
 	if n.commitLog[msg.Sequence] == nil {
 		n.commitLog[msg.Sequence] = make(map[string]*CommitMsg)
@@ -463,7 +557,7 @@ func (n *PBFTNode) HandleCommit(msg *CommitMsg) error {
 		n.nodeID, msg.NodeID, msg.Sequence, current, required)
 
 	// Check if we have quorum (2f+1 COMMIT messages)
-	if n.checkCommitQuorum(msg.Sequence) {
+	if n.checkCommitQuorum(msg.Sequence, msg.Digest) {
 		// Only execute if PRE-PREPARE has been processed (request exists).
 		if _, hasRequest := n.requestLog[msg.Sequence]; hasRequest {
 			return n.executeRequest(msg.Sequence)
@@ -476,8 +570,8 @@ func (n *PBFTNode) HandleCommit(msg *CommitMsg) error {
 }
 
 // checkQuorum checks if the number of votes meets the 2f+1 quorum requirement.
-// phase is used for logging (e.g. "Prepare", "Commit").
-func (n *PBFTNode) checkQuorum(phase string, sequence int64, voteCount int) bool {
+// Only votes whose digest matches the expected digest are counted.
+func (n *PBFTNode) checkQuorum(phase string, sequence int64, digest string, voteCount int) bool {
 	required := 2*n.f + 1
 	// Ensure at least 1 is required even for single node
 	if required < 1 {
@@ -485,19 +579,32 @@ func (n *PBFTNode) checkQuorum(phase string, sequence int64, voteCount int) bool
 	}
 	hasQuorum := voteCount >= required
 	if hasQuorum {
-		fmt.Printf("PBFT: %s quorum reached for seq %d (%d/%d messages)\n", phase, sequence, voteCount, required)
+		fmt.Printf("PBFT: %s quorum reached for seq %d (%d/%d messages, digest %s)\n",
+			phase, sequence, voteCount, required, digest)
 	}
 	return hasQuorum
 }
 
-// checkPrepareQuorum checks if we have enough PREPARE messages
-func (n *PBFTNode) checkPrepareQuorum(sequence int64) bool {
-	return n.checkQuorum("Prepare", sequence, len(n.prepareLog[sequence]))
+// checkPrepareQuorum checks if we have enough matching PREPARE messages.
+func (n *PBFTNode) checkPrepareQuorum(sequence int64, digest string) bool {
+	count := 0
+	for _, m := range n.prepareLog[sequence] {
+		if m.Digest == digest {
+			count++
+		}
+	}
+	return n.checkQuorum("Prepare", sequence, digest, count)
 }
 
-// checkCommitQuorum checks if we have enough COMMIT messages
-func (n *PBFTNode) checkCommitQuorum(sequence int64) bool {
-	return n.checkQuorum("Commit", sequence, len(n.commitLog[sequence]))
+// checkCommitQuorum checks if we have enough matching COMMIT messages.
+func (n *PBFTNode) checkCommitQuorum(sequence int64, digest string) bool {
+	count := 0
+	for _, m := range n.commitLog[sequence] {
+		if m.Digest == digest {
+			count++
+		}
+	}
+	return n.checkQuorum("Commit", sequence, digest, count)
 }
 
 // moveToCommitPhase moves to the commit phase
@@ -526,7 +633,7 @@ func (n *PBFTNode) moveToCommitPhase(sequence int64, digest string) error {
 		fmt.Printf("Failed to serialize COMMIT: %v\n", err)
 		return err
 	}
-	data, err := SerializePBFTMessage(2, payload, n.nodeID) // 2 = COMMIT type
+	data, err := SignMessage(n.identity, pb.ValidatorMessage_COMMIT, payload, time.Now().UnixNano())
 	if err != nil {
 		fmt.Printf("Failed to wrap COMMIT message: %v\n", err)
 		return err
@@ -542,7 +649,7 @@ func (n *PBFTNode) moveToCommitPhase(sequence int64, digest string) error {
 	}()
 
 	// Check if we already have quorum (important for single-node case)
-	if n.checkCommitQuorum(sequence) {
+	if n.checkCommitQuorum(sequence, digest) {
 		return n.executeRequest(sequence)
 	}
 
@@ -764,7 +871,7 @@ func (n *PBFTNode) initiateViewChange() {
 	if err != nil {
 		fmt.Printf("Failed to serialize VIEW_CHANGE: %v\n", err)
 	} else {
-		data, err := SerializePBFTMessage(3, payload, n.nodeID) // 3 = VIEW_CHANGE type
+		data, err := SignMessage(n.identity, pb.ValidatorMessage_VIEW_CHANGE, payload, time.Now().UnixNano())
 		if err != nil {
 			fmt.Printf("Failed to wrap VIEW_CHANGE message: %v\n", err)
 		} else {
@@ -942,7 +1049,7 @@ func (n *PBFTNode) createCheckpoint(sequence int64) {
 		fmt.Printf("Failed to serialize CHECKPOINT: %v\n", err)
 		return
 	}
-	data, err := SerializePBFTMessage(4, payload, n.nodeID) // 4 = CHECKPOINT type
+	data, err := SignMessage(n.identity, pb.ValidatorMessage_CHECKPOINT, payload, time.Now().UnixNano())
 	if err != nil {
 		fmt.Printf("Failed to wrap CHECKPOINT message: %v\n", err)
 		return
@@ -1051,43 +1158,78 @@ func networkMessageTypeName(msgType int32) string {
 	return fmt.Sprintf("UNKNOWN(%d)", msgType)
 }
 
-// HandleNetworkMessage processes incoming PBFT messages from the network layer
-func (n *PBFTNode) HandleNetworkMessage(msgType int32, payload []byte) error {
+// HandleNetworkMessage processes incoming PBFT messages from the network layer.
+// The data must be a signed ValidatorMessage envelope; the signature is
+// verified before anything is dispatched, and the delivering transport peer
+// is recorded on vote messages so the vote can be bound to the peer that
+// carried it.
+func (n *PBFTNode) HandleNetworkMessage(msgType pb.ValidatorMessage_Type, data []byte, sender peer.ID) error {
 	// Map message type to name for logging
-	msgTypeName := networkMessageTypeName(msgType)
+	msgTypeName := networkMessageTypeName(int32(msgType))
 
 	fmt.Printf("PBFT: Node %s HandleNetworkMessage called with type %s (payload size: %d bytes)\n",
-		n.nodeID, msgTypeName, len(payload))
+		n.nodeID, msgTypeName, len(data))
+
+	// Authenticate the envelope before dispatching anything.
+	verified, err := VerifyMessage(data)
+	if err != nil {
+		return fmt.Errorf("PBFT: Node %s rejecting %s message from peer %s: %w", n.nodeID, msgTypeName, sender, err)
+	}
+	if verified.Type != msgType {
+		return fmt.Errorf("message type mismatch: envelope says %v, dispatch says %v", verified.Type, msgType)
+	}
+	payload := verified.Payload
 
 	// Message types that are not consumed by the consensus loop are handled
 	// directly by their dedicated handlers.
 	switch msgType {
-	case 3: // VIEW_CHANGE
+	case pb.ValidatorMessage_VIEW_CHANGE:
 		viewChangeMsg, err := DeserializeViewChange(payload)
 		if err != nil {
 			return fmt.Errorf("failed to deserialize view change: %w", err)
 		}
 		return n.HandleViewChange(viewChangeMsg)
-	case 4: // CHECKPOINT
+	case pb.ValidatorMessage_CHECKPOINT:
 		ckpt, err := DeserializeCheckpoint(payload)
 		if err != nil {
 			return fmt.Errorf("failed to deserialize checkpoint: %w", err)
 		}
 		return n.HandleCheckpoint(ckpt)
-	case 6: // HEARTBEAT
+	case pb.ValidatorMessage_HEARTBEAT:
 		fmt.Printf("PBFT: Node %s received HEARTBEAT (payload size: %d bytes)\n", n.nodeID, len(payload))
 		return nil
-	case 7: // CLIENT_REQUEST - forwarded from non-primary node
+	case pb.ValidatorMessage_CLIENT_REQUEST:
 		return n.handleClientRequest(payload)
 	}
 
 	// Deserialize the message types that are queued for the consensus loop.
-	msg, err := n.deserializeQueuedMessage(msgType, payload)
+	msg, err := n.deserializeQueuedMessage(int32(msgType), payload)
 	if err != nil {
 		return err
 	}
 	if msg == nil {
-		return fmt.Errorf("unsupported PBFT message type: %d", msgType)
+		return fmt.Errorf("unsupported PBFT message type: %v", msgType)
+	}
+
+	// Bind the vote to the authenticated transport peer that delivered it.
+	// The proposer's claimed node ID travels alongside for the primary check.
+	// The binding is enforced here at ingress (so the sender learns of a
+	// rejection immediately) and again when the vote is counted, since the
+	// mapping may have changed while the message waited in the queue.
+	switch m := msg.(type) {
+	case *PrePrepareMsg:
+		m.SenderPeer = sender
+		m.SenderID = verified.SenderId
+	case *PrepareMsg:
+		m.SenderPeer = sender
+		if err := n.recordVote(m.NodeID, sender); err != nil {
+			return err
+		}
+	case *CommitMsg:
+		m.SenderPeer = sender
+		if err := n.recordVote(m.NodeID, sender); err != nil {
+			return err
+		}
 	}
 
 	// Inject into message queue
