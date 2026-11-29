@@ -14,6 +14,7 @@ type MessageRouter struct {
 	pbftHandler      PBFTHandler
 	stateHandler     StateHandler
 	stateSyncHandler StateSyncHandler
+	gossipHandler    GossipHandler
 }
 
 // PBFTHandler processes PBFT consensus messages.
@@ -26,6 +27,9 @@ type StateHandler func(update *pb.StateUpdate) error
 // StateSyncHandler processes state sync messages (request/response).
 // The sender is the authenticated libp2p peer that delivered the message.
 type StateSyncHandler func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error
+
+// GossipHandler processes gossip-layer payloads (a serialized GossipMessage).
+type GossipHandler func(payload []byte, sender peer.ID) error
 
 // NewMessageRouter creates a new message router
 func NewMessageRouter() *MessageRouter {
@@ -45,6 +49,11 @@ func (r *MessageRouter) RegisterStateHandler(handler StateHandler) {
 // RegisterStateSyncHandler registers the state sync request/response handler
 func (r *MessageRouter) RegisterStateSyncHandler(handler StateSyncHandler) {
 	r.stateSyncHandler = handler
+}
+
+// RegisterGossipHandler registers the gossip payload handler.
+func (r *MessageRouter) RegisterGossipHandler(handler GossipHandler) {
+	r.gossipHandler = handler
 }
 
 // RouteMessage routes a message to the appropriate handler based on its type
@@ -125,6 +134,15 @@ func (r *MessageRouter) RouteMessage(data []byte, senderID peer.ID) error {
 			return fmt.Errorf("no state sync handler registered")
 		}
 		return r.stateSyncHandler(msg.Type, msg.Payload, senderID)
+
+	case pb.ValidatorMessage_GOSSIP:
+		// The outer envelope is unsigned because relays cannot re-sign the
+		// origin's message. The application payload inside the GossipMessage is
+		// signed and is verified by the handler before it is applied.
+		if r.gossipHandler == nil {
+			return fmt.Errorf("no gossip handler registered")
+		}
+		return r.gossipHandler(msg.Payload, senderID)
 
 	default:
 		return fmt.Errorf("unknown message type: %v from peer %s", msg.Type, senderID)
