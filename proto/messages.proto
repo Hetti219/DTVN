@@ -17,6 +17,7 @@ message ValidatorMessage {
     CLIENT_REQUEST = 7;
     STATE_SYNC_REQUEST = 8;
     STATE_SYNC_RESPONSE = 9;
+    NEW_VIEW = 10;
   }
   Type type = 1;
   bytes payload = 2;
@@ -62,6 +63,14 @@ message PreparedProof {
   int64 sequence = 1;
   bytes digest = 2;
   int64 view = 3;
+}
+
+// NewView is sent by the primary elected for a new view, carrying the
+// certificates it has prepared so replicas can adopt the new view.
+message NewView {
+  int64 new_view = 1;
+  string node_id = 2;
+  bytes prepared_certificate = 3;
 }
 
 // Checkpoint message for state snapshots

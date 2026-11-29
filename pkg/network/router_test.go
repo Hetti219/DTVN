@@ -373,6 +373,23 @@ func TestViewChangeCheckpointHeartbeatRouting(t *testing.T) {
 		assert.Equal(t, pb.ValidatorMessage_VIEW_CHANGE, receivedType)
 	})
 
+	t.Run("NewViewMessage", func(t *testing.T) {
+		router := NewMessageRouter()
+
+		receivedType := pb.ValidatorMessage_Type(-1)
+
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
+			receivedType = msgType
+			return nil
+		})
+
+		data := signTestMessage(t, pb.ValidatorMessage_NEW_VIEW, []byte("new-view"))
+
+		err = router.RouteMessage(data, senderID)
+		require.NoError(t, err)
+		assert.Equal(t, pb.ValidatorMessage_NEW_VIEW, receivedType)
+	})
+
 	t.Run("CheckpointMessage", func(t *testing.T) {
 		router := NewMessageRouter()
 

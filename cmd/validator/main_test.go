@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/assert"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/Hetti219/DTVN/internal/crypto"
 	"github.com/Hetti219/DTVN/pkg/network"
+	"github.com/Hetti219/DTVN/pkg/state"
 	pb "github.com/Hetti219/DTVN/proto"
 )
 
@@ -55,6 +57,111 @@ func newTestValidatorNode(t *testing.T, totalNodes int) *ValidatorNode {
 	t.Cleanup(func() { require.NoError(t, node.Stop()) })
 
 	return node
+}
+
+// TestConsumeAndDisputeRequireConsensus verifies that consume and dispute
+// cannot mutate state locally: with no quorum available, both must fail and
+// leave the ticket untouched.
+func TestConsumeAndDisputeRequireConsensus(t *testing.T) {
+	node := newTestValidatorNode(t, 4)
+
+	require.NoError(t, node.stateMachine.IssueTicket("TICKET-001", []byte("{}")))
+	require.NoError(t, node.stateMachine.ValidateTicket("TICKET-001", "node0", nil))
+
+	require.Error(t, node.ConsumeTicket("TICKET-001"))
+	ticket, err := node.stateMachine.GetTicket("TICKET-001")
+	require.NoError(t, err)
+	assert.Equal(t, state.StateValidated, ticket.State,
+		"consume must not apply without consensus")
+
+	require.Error(t, node.DisputeTicket("TICKET-001"))
+	ticket, err = node.stateMachine.GetTicket("TICKET-001")
+	require.NoError(t, err)
+	assert.Equal(t, state.StateValidated, ticket.State,
+		"dispute must not apply without consensus")
+}
+
+// TestConsumeAndDisputeThroughConsensus exercises the full single-node
+// proposal path for CONSUME and DISPUTE.
+func TestConsumeAndDisputeThroughConsensus(t *testing.T) {
+	node := newTestValidatorNode(t, 1)
+
+	require.NoError(t, node.stateMachine.IssueTicket("TICKET-001", []byte("{}")))
+	require.NoError(t, node.ValidateTicket("TICKET-001", nil))
+	require.NoError(t, node.ConsumeTicket("TICKET-001"))
+
+	ticket, err := node.stateMachine.GetTicket("TICKET-001")
+	require.NoError(t, err)
+	assert.Equal(t, state.StateConsumed, ticket.State)
+
+	require.NoError(t, node.stateMachine.IssueTicket("TICKET-002", []byte("{}")))
+	require.NoError(t, node.ValidateTicket("TICKET-002", nil))
+	require.NoError(t, node.DisputeTicket("TICKET-002"))
+
+	ticket, err = node.stateMachine.GetTicket("TICKET-002")
+	require.NoError(t, err)
+	assert.Equal(t, state.StateDisputed, ticket.State)
+}
+
+// TestStateSyncAppliesTerminalStates verifies that a state-sync response can
+// advance an existing VALIDATED ticket to CONSUMED.
+func TestStateSyncAppliesTerminalStates(t *testing.T) {
+	node := newTestValidatorNode(t, 1)
+
+	require.NoError(t, node.stateMachine.IssueTicket("TICKET-001", []byte("{}")))
+	require.NoError(t, node.stateMachine.ValidateTicket("TICKET-001", "node0", nil))
+
+	payload := terminalStateResponse(t, "TICKET-001", pb.State_CONSUMED)
+	require.NoError(t, node.handleStateSyncResponse(payload, mustPeerID(t, "node0")))
+
+	ticket, err := node.stateMachine.GetTicket("TICKET-001")
+	require.NoError(t, err)
+	assert.Equal(t, state.StateConsumed, ticket.State,
+		"state sync must propagate CONSUMED to an already-validated ticket")
+}
+
+// TestStateSyncNormalisesIllegalRemoteState verifies that an unknown ticket
+// arriving straight in a terminal state is normalised by the transition guard.
+func TestStateSyncNormalisesIllegalRemoteState(t *testing.T) {
+	node := newTestValidatorNode(t, 1)
+
+	payload := terminalStateResponse(t, "TICKET-999", pb.State_CONSUMED)
+	require.NoError(t, node.handleStateSyncResponse(payload, mustPeerID(t, "node0")))
+
+	ticket, err := node.stateMachine.GetTicket("TICKET-999")
+	require.NoError(t, err)
+	assert.Equal(t, state.StateIssued, ticket.State,
+		"a fresh peer must not be able to inject a ticket straight into CONSUMED")
+}
+
+// terminalStateResponse builds a state-sync response carrying one terminal
+// ticket state with a clock that is newer than a locally validated ticket.
+func terminalStateResponse(t *testing.T, ticketID string, ticketState pb.State) []byte {
+	t.Helper()
+
+	response := &pb.StateSyncResponse{
+		ResponderId:     "node0",
+		CurrentSequence: 1,
+		ValidatedTickets: []*pb.TicketState{{
+			TicketId:    ticketID,
+			State:       ticketState,
+			ValidatorId: "node1",
+			LastUpdated: time.Now().Unix() + 100,
+			VectorClock: &pb.VectorClock{Clocks: map[string]uint64{"node0": 2}},
+		}},
+		Timestamp: time.Now().Unix(),
+	}
+	payload, err := proto.Marshal(response)
+	require.NoError(t, err)
+	return payload
+}
+
+func mustPeerID(t *testing.T, nodeID string) peer.ID {
+	t.Helper()
+
+	p, err := network.DeterministicPeerID(nodeID)
+	require.NoError(t, err)
+	return p
 }
 
 // TestStateSyncRequestBindsRequesterPeer verifies that a sync request only

@@ -238,6 +238,11 @@ func (sm *StateMachine) DisputeTicket(ticketID, validatorID string) error {
 		return fmt.Errorf("ticket %s not found", ticketID)
 	}
 
+	if ticket.State != StateValidated {
+		return fmt.Errorf("cannot dispute ticket %s in state %s: only a VALIDATED ticket can be disputed",
+			ticketID, ticket.State)
+	}
+
 	// Transition to DISPUTED
 	oldState := ticket.State
 	ticket.State = StateDisputed
@@ -327,30 +332,76 @@ func (sm *StateMachine) GetTransitions() []StateTransition {
 	return transitions
 }
 
-// MergeState merges state from another node
+// canTransition reports whether from -> to is a legal ticket transition.
+// CONSUMED and DISPUTED are terminal; a ticket must be VALIDATED before it can
+// be consumed or disputed.
+func (sm *StateMachine) canTransition(from, to TicketState) bool {
+	switch from {
+	case StateIssued:
+		return to == StateValidated
+	case StateValidated:
+		return to == StateConsumed || to == StateDisputed
+	default:
+		return false
+	}
+}
+
+// MergeState merges state received from another node. Remote peers may only
+// move a ticket along a legal edge; a new ticket claiming a state that is not
+// reachable directly from ISSUED is normalised instead of trusted.
 func (sm *StateMachine) MergeState(tickets []*Ticket) error {
+	return sm.mergeState(tickets, false)
+}
+
+// RestoreState loads locally persisted tickets. Unlike MergeState it trusts
+// the stored state: it was already accepted before the node shut down.
+func (sm *StateMachine) RestoreState(tickets []*Ticket) error {
+	return sm.mergeState(tickets, true)
+}
+
+func (sm *StateMachine) mergeState(tickets []*Ticket, trustNew bool) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
 	for _, remoteTicket := range tickets {
+		remoteVC := remoteTicket.VectorClock
+		if remoteVC == nil {
+			remoteVC = NewVectorClock(sm.nodeID)
+		}
+
 		localTicket, exists := sm.currentState[remoteTicket.ID]
 
 		if !exists {
-			// New ticket, add it
+			state := remoteTicket.State
+			if !trustNew && !sm.canTransition(StateIssued, state) {
+				fmt.Printf("StateMachine: rejecting illegal remote state %s for ticket %s, normalising to ISSUED\n",
+					state, remoteTicket.ID)
+				state = StateIssued
+			}
+
 			sm.currentState[remoteTicket.ID] = &Ticket{
 				ID:          remoteTicket.ID,
-				State:       remoteTicket.State,
+				State:       state,
 				Data:        remoteTicket.Data,
 				ValidatorID: remoteTicket.ValidatorID,
 				Timestamp:   remoteTicket.Timestamp,
-				VectorClock: remoteTicket.VectorClock.Copy(),
+				VectorClock: remoteVC.Copy(),
 				Metadata:    copyMetadata(remoteTicket.Metadata),
 			}
 			continue
 		}
 
+		// Same-state updates carry newer clocks and attribution; anything else
+		// must be a legal edge or it is ignored.
+		if remoteTicket.State != localTicket.State &&
+			!sm.canTransition(localTicket.State, remoteTicket.State) {
+			fmt.Printf("StateMachine: rejecting illegal remote transition %s -> %s for ticket %s\n",
+				localTicket.State, remoteTicket.State, remoteTicket.ID)
+			continue
+		}
+
 		// Compare vector clocks to determine which state is newer
-		comparison := localTicket.VectorClock.Compare(remoteTicket.VectorClock)
+		comparison := localTicket.VectorClock.Compare(remoteVC)
 
 		switch comparison {
 		case Concurrent:
@@ -359,14 +410,14 @@ func (sm *StateMachine) MergeState(tickets []*Ticket) error {
 				localTicket.State = remoteTicket.State
 				localTicket.ValidatorID = remoteTicket.ValidatorID
 				localTicket.Timestamp = remoteTicket.Timestamp
-				localTicket.VectorClock = remoteTicket.VectorClock.Copy()
+				localTicket.VectorClock = remoteVC.Copy()
 			}
 		case Before:
 			// Remote is newer, update local
 			localTicket.State = remoteTicket.State
 			localTicket.ValidatorID = remoteTicket.ValidatorID
 			localTicket.Timestamp = remoteTicket.Timestamp
-			localTicket.VectorClock = remoteTicket.VectorClock.Copy()
+			localTicket.VectorClock = remoteVC.Copy()
 		case After, Equal:
 			// Local is newer or equal, keep local state
 			continue
@@ -375,7 +426,9 @@ func (sm *StateMachine) MergeState(tickets []*Ticket) error {
 
 	// Merge vector clocks
 	for _, remoteTicket := range tickets {
-		sm.vectorClock.Merge(remoteTicket.VectorClock)
+		if remoteTicket.VectorClock != nil {
+			sm.vectorClock.Merge(remoteTicket.VectorClock)
+		}
 	}
 
 	return nil

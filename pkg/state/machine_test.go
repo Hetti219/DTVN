@@ -492,6 +492,78 @@ func TestMergeState(t *testing.T) {
 	})
 }
 
+// TestMergeStateRejectsIllegalTransition verifies that a remote peer cannot
+// inject a new ticket directly into a terminal state.
+func TestMergeStateRejectsIllegalTransition(t *testing.T) {
+	sm := NewStateMachine("node0")
+
+	remote := []*Ticket{{
+		ID:    "TICKET-999",
+		State: StateConsumed,
+		Data:  []byte("{}"),
+	}}
+
+	require.NoError(t, sm.MergeState(remote))
+
+	ticket, err := sm.GetTicket("TICKET-999")
+	require.NoError(t, err)
+	assert.Equal(t, StateIssued, ticket.State,
+		"a remote peer must not be able to inject a ticket directly into CONSUMED")
+}
+
+// TestMergeStateRejectsIllegalUpdate verifies that an existing local state
+// cannot be moved backwards or sideways by a newer remote claim.
+func TestMergeStateRejectsIllegalUpdate(t *testing.T) {
+	sm := NewStateMachine("node0")
+
+	require.NoError(t, issueAndValidate(sm, "TICKET-001", "node0", []byte("{}")))
+	require.NoError(t, sm.ConsumeTicket("TICKET-001", "node0"))
+
+	local, err := sm.GetTicket("TICKET-001")
+	require.NoError(t, err)
+
+	remote := local
+	remote.State = StateDisputed
+	remote.Timestamp = time.Now().Unix() + 1000
+	remote.VectorClock.Update("node9", 99) // make the remote clock strictly newer
+
+	require.NoError(t, sm.MergeState([]*Ticket{remote}))
+
+	ticket, err := sm.GetTicket("TICKET-001")
+	require.NoError(t, err)
+	assert.Equal(t, StateConsumed, ticket.State,
+		"CONSUMED is terminal; a remote peer must not transition it to DISPUTED")
+}
+
+// TestRestoreStatePreservesTerminalState verifies that reloading tickets from
+// local storage is trusted and is not normalised by the remote-peer guard.
+func TestRestoreStatePreservesTerminalState(t *testing.T) {
+	sm := NewStateMachine("node0")
+
+	require.NoError(t, sm.RestoreState([]*Ticket{{
+		ID:          "TICKET-001",
+		State:       StateConsumed,
+		Data:        []byte("{}"),
+		VectorClock: NewVectorClock("node0"),
+	}}))
+
+	ticket, err := sm.GetTicket("TICKET-001")
+	require.NoError(t, err)
+	assert.Equal(t, StateConsumed, ticket.State,
+		"persisted terminal state must survive a restart")
+}
+
+// TestDisputeRequiresSourceState verifies that only a VALIDATED ticket can be
+// disputed.
+func TestDisputeRequiresSourceState(t *testing.T) {
+	sm := NewStateMachine("node0")
+
+	require.NoError(t, sm.IssueTicket("TICKET-001", []byte("{}")))
+
+	err := sm.DisputeTicket("TICKET-001", "node0")
+	assert.Error(t, err, "disputing an ISSUED ticket must be rejected")
+}
+
 // TestSyncTicket tests ticket synchronization
 func TestSyncTicket(t *testing.T) {
 	t.Run("SyncNewTicket", func(t *testing.T) {

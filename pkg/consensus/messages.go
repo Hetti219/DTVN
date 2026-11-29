@@ -318,6 +318,40 @@ func DeserializeViewChange(data []byte) (*ViewChangeMsg, error) {
 	}, nil
 }
 
+// SerializeNewView serializes a NewViewMsg to protobuf format.
+func SerializeNewView(msg *NewViewMsg) ([]byte, error) {
+	newView := &pb.NewView{
+		NewView:             msg.NewView,
+		NodeId:              msg.NodeID,
+		PreparedCertificate: msg.PreparedCertificate,
+	}
+
+	data, err := proto.Marshal(newView)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal NewView: %w", err)
+	}
+
+	return data, nil
+}
+
+// DeserializeNewView deserializes a NewViewMsg from protobuf format.
+func DeserializeNewView(data []byte) (*NewViewMsg, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("cannot deserialize NewView: empty payload")
+	}
+
+	newView := &pb.NewView{}
+	if err := proto.Unmarshal(data, newView); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal NewView: %w", err)
+	}
+
+	return &NewViewMsg{
+		NewView:             newView.NewView,
+		NodeID:              newView.NodeId,
+		PreparedCertificate: newView.PreparedCertificate,
+	}, nil
+}
+
 // SerializeCheckpoint serializes a Checkpoint to protobuf format
 func SerializeCheckpoint(ckpt *Checkpoint) ([]byte, error) {
 	checkpoint := &pb.Checkpoint{
