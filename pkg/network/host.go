@@ -7,9 +7,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"sync/atomic"
+
+	internalcrypto "github.com/Hetti219/DTVN/internal/crypto"
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -70,11 +71,9 @@ type Config struct {
 
 func GenerateDeterministicKey(nodeID string) (crypto.PrivKey, error) {
 
-	salt := os.Getenv("DTVN_KEY_SEED")
-	if salt == "" {
-		salt = "dtvn-validator-key-v1" // only for testing
-	}
-	seed := sha256.Sum256([]byte(salt + nodeID))
+	// The libp2p host key is intentionally deterministic (stable peer IDs).
+	// Consensus signing keys must never use this seed — see crypto.Identity.
+	seed := sha256.Sum256([]byte(internalcrypto.ClusterKeySeed() + nodeID))
 
 	// Generate Ed25519 key from the deterministic seed
 	// Ed25519 keys are derived from a 32-byte seed
