@@ -1041,10 +1041,138 @@ func TestViewChange(t *testing.T) {
 		// Wait for view timer to fire (500ms + margin)
 		time.Sleep(800 * time.Millisecond)
 
-		// View should have changed
-		newView := node.GetView()
-		assert.Greater(t, newView, initialView)
+		// A lone node can only vote; it cannot advance without 2f+1 votes.
+		node.mu.RLock()
+		vote := node.viewChangeLog[initialView+1]["node1"]
+		node.mu.RUnlock()
+		assert.NotNil(t, vote, "the timeout must produce a VIEW_CHANGE vote")
+		assert.Equal(t, initialView, node.GetView(),
+			"the view must not advance until a quorum of nodes votes")
 	})
+}
+
+// TestRepeatedPendingNotificationsDoNotRearmViewChange verifies that forwarded
+// request retries cannot postpone the view timeout indefinitely.
+func TestRepeatedPendingNotificationsDoNotRearmViewChange(t *testing.T) {
+	node := newAuthTestNode(t, "node1", 4, false)
+
+	node.NotifyPendingRequest() // arms the timer
+
+	node.mu.Lock()
+	node.hasPendingClientRequest = false
+	node.viewChangeTarget = 1 // a vote is already in flight
+	node.mu.Unlock()
+
+	node.NotifyPendingRequest() // forwarder retry
+
+	node.mu.RLock()
+	pending := node.hasPendingClientRequest
+	node.mu.RUnlock()
+	assert.False(t, pending, "retries must not re-arm the timer during an in-flight view change")
+}
+
+// TestInitiateViewChangeWaitsForQuorum verifies that a node votes for the next
+// view but does not unilaterally move to it: liveness requires 2f+1 votes.
+func TestInitiateViewChangeWaitsForQuorum(t *testing.T) {
+	node := newAuthTestNode(t, "node0", 4, true)
+	node.NotifyPendingRequest()
+
+	node.initiateViewChange()
+
+	assert.Equal(t, int64(0), node.GetView(),
+		"one node's timeout must not advance the view without a quorum")
+
+	node.mu.RLock()
+	vote := node.viewChangeLog[1]["node0"]
+	target := node.viewChangeTarget
+	node.mu.RUnlock()
+
+	require.NotNil(t, vote, "the node must record its own VIEW_CHANGE vote")
+	assert.Equal(t, int64(1), vote.NewView)
+	assert.Equal(t, int64(1), target)
+}
+
+// TestViewChangeQuorumAdvances verifies the transition happens only once
+// 2f+1 nodes vote for the same target view.
+func TestViewChangeQuorumAdvances(t *testing.T) {
+	node := newAuthTestNode(t, "node0", 4, true)
+	node.NotifyPendingRequest()
+	node.initiateViewChange() // own vote for view 1
+
+	require.NoError(t, node.HandleViewChange(&ViewChangeMsg{NewView: 1, NodeID: "node1"}))
+	assert.Equal(t, int64(0), node.GetView(), "two votes are not a quorum of 3")
+
+	require.NoError(t, node.HandleViewChange(&ViewChangeMsg{NewView: 1, NodeID: "node2"}))
+	assert.Equal(t, int64(1), node.GetView(), "3 matching votes must advance the view")
+	assert.False(t, node.IsPrimary(), "node1 is the primary for view 1")
+
+	node.mu.RLock()
+	assert.Empty(t, node.prepareLog, "stale prepare votes must not survive a view change")
+	assert.Empty(t, node.commitLog, "stale commit votes must not survive a view change")
+	assert.Zero(t, node.viewChangeTarget)
+	node.mu.RUnlock()
+}
+
+// TestViewChangeVotesConvergeAcrossNodes verifies that independent timeouts
+// vote for the same target view and all nodes converge after exchanging votes.
+func TestViewChangeVotesConvergeAcrossNodes(t *testing.T) {
+	const totalNodes = 4
+	nodes := make([]*PBFTNode, 3)
+	for i := range nodes {
+		nodes[i] = newAuthTestNode(t, fmt.Sprintf("node%d", i), totalNodes, i == 0)
+		nodes[i].NotifyPendingRequest()
+		nodes[i].initiateViewChange()
+		assert.Equal(t, int64(0), nodes[i].GetView(),
+			"no node may advance before a quorum of votes")
+	}
+
+	votes := []*ViewChangeMsg{
+		{NewView: 1, NodeID: "node0"},
+		{NewView: 1, NodeID: "node1"},
+		{NewView: 1, NodeID: "node2"},
+	}
+	for _, n := range nodes {
+		for _, v := range votes {
+			require.NoError(t, n.HandleViewChange(v))
+		}
+		assert.Equal(t, int64(1), n.GetView(), "every node must converge on the same view")
+	}
+}
+
+// TestHandleNewViewAdoptsPrimaryAnnouncedView verifies that the elected primary
+// can announce a new view (carrying its prepared certificate) and lagging nodes
+// adopt it.
+func TestHandleNewViewAdoptsPrimaryAnnouncedView(t *testing.T) {
+	node := newBoundAuthTestNode(t, "node0", 4, true)
+
+	nv := &NewViewMsg{
+		NewView:             1,
+		NodeID:              "node1",
+		PreparedCertificate: []byte("5:digest\n"),
+	}
+	payload, err := SerializeNewView(nv)
+	require.NoError(t, err)
+
+	signed := signVote(t, "node1", pb.ValidatorMessage_NEW_VIEW, payload)
+	require.NoError(t, node.HandleNetworkMessage(pb.ValidatorMessage_NEW_VIEW, signed, "peer-node1"))
+
+	assert.Equal(t, int64(1), node.GetView())
+	assert.False(t, node.IsPrimary())
+}
+
+// TestHandleNewViewRejectsNonPrimary verifies that a node cannot announce a
+// new view on behalf of the primary.
+func TestHandleNewViewRejectsNonPrimary(t *testing.T) {
+	node := newBoundAuthTestNode(t, "node0", 4, true)
+
+	nv := &NewViewMsg{NewView: 1, NodeID: "node2"}
+	payload, err := SerializeNewView(nv)
+	require.NoError(t, err)
+
+	signed := signVote(t, "node2", pb.ValidatorMessage_NEW_VIEW, payload)
+	err = node.HandleNetworkMessage(pb.ValidatorMessage_NEW_VIEW, signed, "peer-node2")
+	assert.Error(t, err, "only the primary elected for the new view may announce it")
+	assert.Equal(t, int64(0), node.GetView())
 }
 
 // TestGetters tests getter methods
@@ -1153,6 +1281,50 @@ func TestGetters(t *testing.T) {
 		node.mu.Unlock()
 		assert.Equal(t, "node0", node.GetPrimary())
 	})
+}
+
+// TestCheckpointDigestChangesWithState verifies that checkpoints commit to the
+// application state, not merely to the sequence number.
+func TestCheckpointDigestChangesWithState(t *testing.T) {
+	node := newAuthTestNode(t, "node0", 4, true)
+
+	d1, err := node.computeStateDigest()
+	require.NoError(t, err)
+
+	node.SetStateProvider(func() ([]byte, error) {
+		return []byte("ticket-set-B"), nil
+	})
+
+	d2, err := node.computeStateDigest()
+	require.NoError(t, err)
+
+	assert.NotEqual(t, d1, d2,
+		"checkpoint digest must depend on state, not just the sequence number")
+}
+
+// TestCreateCheckpointUsesStateDigest verifies createCheckpoint stores the
+// digest produced by the injected state provider.
+func TestCreateCheckpointUsesStateDigest(t *testing.T) {
+	node := newAuthTestNode(t, "node0", 4, true)
+
+	node.SetStateProvider(func() ([]byte, error) { return []byte("state-A"), nil })
+	node.createCheckpoint(10)
+
+	node.mu.RLock()
+	ckptA := node.checkpoints[10]
+	node.mu.RUnlock()
+	require.NotNil(t, ckptA)
+
+	node.SetStateProvider(func() ([]byte, error) { return []byte("state-B"), nil })
+	node.createCheckpoint(20)
+
+	node.mu.RLock()
+	ckptB := node.checkpoints[20]
+	node.mu.RUnlock()
+	require.NotNil(t, ckptB)
+
+	assert.NotEqual(t, ckptA.StateDigest, ckptB.StateDigest,
+		"different application states must produce different checkpoint digests")
 }
 
 // TestDigestCoversRequestContent guards PBFT safety: replicas must not agree
