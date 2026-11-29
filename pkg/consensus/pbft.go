@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,6 +60,15 @@ type PBFTNode struct {
 	viewChangeLog        map[int64]map[string]*ViewChangeMsg
 	peerByNodeID         map[string]peer.ID
 	knownNodeIDs         map[string]struct{}
+	// viewChangeTarget is the view this node is currently voting for. It stays
+	// non-zero until the vote succeeds or the request completes, so the timer
+	// retries a lost VIEW_CHANGE instead of going quiet.
+	viewChangeTarget int64
+
+	// stateProvider encodes application state for checkpoint digests. It is
+	// injected so the consensus layer does not depend on the state package.
+	stateProvider   stateProvider
+	stateProviderMu sync.RWMutex
 
 	// Tracks whether this non-primary node has a pending client request
 	// that the primary hasn't started consensus for. Enables view change
@@ -168,6 +179,14 @@ type ViewChangeMsg struct {
 	NodeID  string
 }
 
+// NewViewMsg represents a NEW_VIEW message: the primary elected for a view
+// announces it and carries the certificates it has prepared.
+type NewViewMsg struct {
+	NewView             int64
+	NodeID              string
+	PreparedCertificate []byte
+}
+
 // ConsensusMessage is the interface for all consensus messages
 type ConsensusMessage interface {
 	GetView() int64
@@ -186,6 +205,11 @@ type ConsensusCallback func(success bool, err error)
 // The replicator receives the request that was committed and should broadcast the
 // resulting state to all connected peers.
 type StateReplicator func(req *Request) error
+
+// stateProvider returns a canonical byte encoding of the current application
+// state. It is injected so the consensus layer does not depend on the state
+// package directly.
+type stateProvider func() ([]byte, error)
 
 // MessageBroadcaster interface for broadcasting messages
 type MessageBroadcaster interface {
@@ -258,6 +282,7 @@ func NewPBFTNode(ctx context.Context, cfg *Config, broadcaster MessageBroadcaste
 		peerByNodeID:     make(map[string]peer.ID),
 		knownNodeIDs:     make(map[string]struct{}, cfg.TotalNodes),
 		identity:         identity,
+		stateProvider:    func() ([]byte, error) { return nil, nil },
 	}
 
 	// The cluster roster is fixed: primary selection already assumes node IDs
@@ -284,6 +309,36 @@ func (n *PBFTNode) BindNodePeer(nodeID string, p peer.ID) {
 // API and to startup tests.
 func (n *PBFTNode) ConsensusPublicKeyHex() string {
 	return n.identity.PublicKeyHex()
+}
+
+// SetStateProvider installs the callback that encodes application state for
+// checkpoint digests. Passing nil resets it to the empty encoding.
+func (n *PBFTNode) SetStateProvider(p func() ([]byte, error)) {
+	if p == nil {
+		p = func() ([]byte, error) { return nil, nil }
+	}
+	n.stateProviderMu.Lock()
+	defer n.stateProviderMu.Unlock()
+	n.stateProvider = p
+}
+
+// computeStateDigest returns a digest over the current application state.
+func (n *PBFTNode) computeStateDigest() (string, error) {
+	n.stateProviderMu.RLock()
+	provider := n.stateProvider
+	n.stateProviderMu.RUnlock()
+
+	if provider == nil {
+		return "", fmt.Errorf("no state provider configured")
+	}
+
+	encoded, err := provider()
+	if err != nil {
+		return "", fmt.Errorf("failed to encode state: %w", err)
+	}
+
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // Start begins the PBFT consensus process
@@ -740,9 +795,10 @@ func (n *PBFTNode) executeRequest(sequence int64) error {
 	// Invoke callback with success
 	n.invokeCallback(req.RequestID, true, nil)
 
-	// Reset to idle
+	// Reset to idle; any in-flight view change is no longer needed.
 	n.state = StateIdle
 	n.hasPendingClientRequest = false
+	n.viewChangeTarget = 0
 
 	// Reset view timer
 	n.viewTimer.Reset(n.viewTimeout)
@@ -858,76 +914,174 @@ func (n *PBFTNode) monitorViewTimeout() {
 	}
 }
 
-// initiateViewChange initiates a view change
+// initiateViewChange votes for the next view. It deliberately does NOT advance
+// n.view: every node derives the same target from its current view, and the
+// transition happens only once 2f+1 nodes have voted for it. Advancing
+// immediately would make each node ignore everyone else's votes, so no quorum
+// would ever accumulate.
 func (n *PBFTNode) initiateViewChange() {
 	n.mu.Lock()
 
-	// Only trigger view change if there's a pending consensus operation
-	// or a pending client request waiting for the primary to act.
-	if n.state == StateIdle && !n.hasPendingClientRequest {
+	// Only trigger view change if there's a pending consensus operation,
+	// a pending client request waiting for the primary to act, or an
+	// in-flight view change that still needs votes.
+	if n.state == StateIdle && !n.hasPendingClientRequest && n.viewChangeTarget == 0 {
 		n.viewTimer.Reset(n.viewTimeout)
 		n.mu.Unlock()
 		return
 	}
 
-	// Clear the pending request flag - we are handling it via view change
+	// Clear the pending request flag - the vote handles it now.
 	n.hasPendingClientRequest = false
 
-	// There's a pending request that hasn't completed - trigger view change
-	fmt.Printf("Node %s: View timeout while in state %s, initiating view change\n", n.nodeID, n.state)
+	target := n.view + 1
+	n.viewChangeTarget = target
 
-	n.view++
-	newView := n.view
+	fmt.Printf("Node %s: View timeout while in state %s, voting for view %d\n",
+		n.nodeID, n.state, target)
 
-	// Calculate which node should be primary for this view
-	primaryIndex := n.view % int64(n.totalNodes)
-	expectedPrimaryID := fmt.Sprintf("node%d", primaryIndex)
-
-	// Update isPrimary based on whether this node matches the expected primary
-	n.isPrimary = (n.nodeID == expectedPrimaryID)
-
-	fmt.Printf("Node %s: View change to view %d, primary should be %s, isPrimary: %v\n",
-		n.nodeID, n.view, expectedPrimaryID, n.isPrimary)
-
-	// Reset state
-	n.state = StateIdle
-	n.viewTimer.Reset(n.viewTimeout)
-
-	// Record own view change vote
-	if n.viewChangeLog[newView] == nil {
-		n.viewChangeLog[newView] = make(map[string]*ViewChangeMsg)
+	if n.viewChangeLog[target] == nil {
+		n.viewChangeLog[target] = make(map[string]*ViewChangeMsg)
 	}
-	n.viewChangeLog[newView][n.nodeID] = &ViewChangeMsg{
-		NewView: newView,
+	n.viewChangeLog[target][n.nodeID] = &ViewChangeMsg{
+		NewView: target,
 		NodeID:  n.nodeID,
 	}
 
+	n.viewTimer.Reset(n.viewTimeout)
+
+	advanced, cert := n.advanceViewIfQuorum(target)
+	becamePrimary := advanced && n.isPrimary
 	n.mu.Unlock()
 
-	// Broadcast VIEW_CHANGE message to other nodes
+	n.broadcastViewChange(target)
+
+	if advanced {
+		n.failPendingCallbacks(fmt.Sprintf("view changed to %d", target))
+		if becamePrimary {
+			n.broadcastNewView(target, cert)
+		}
+	}
+}
+
+// advanceViewIfQuorum moves this node to target once 2f+1 VIEW_CHANGE votes
+// for that view are recorded. The caller must hold n.mu. It returns the
+// prepared certificate captured from the old view and whether the node moved.
+func (n *PBFTNode) advanceViewIfQuorum(target int64) (bool, []byte) {
+	if target <= n.view {
+		return false, nil
+	}
+
+	required := 2*n.f + 1
+	if required < 1 {
+		required = 1
+	}
+	if len(n.viewChangeLog[target]) < required {
+		return false, nil
+	}
+
+	// Capture what this node has prepared before the logs are cleared.
+	cert := n.encodePreparedCertificate()
+
+	fmt.Printf("PBFT: Node %s has VIEW_CHANGE quorum for view %d, transitioning\n",
+		n.nodeID, target)
+
+	n.view = target
+	primaryIndex := n.view % int64(n.totalNodes)
+	expectedPrimaryID := fmt.Sprintf("node%d", primaryIndex)
+	n.isPrimary = n.nodeID == expectedPrimaryID
+	n.viewChangeTarget = 0
+
+	// Old-view votes must never count in the new view.
+	n.state = StateIdle
+	n.hasPendingClientRequest = false
+	n.requestLog = make(map[int64]*Request)
+	n.prepareLog = make(map[int64]map[string]*PrepareMsg)
+	n.commitLog = make(map[int64]map[string]*CommitMsg)
+	n.viewTimer.Reset(n.viewTimeout)
+
+	for v := range n.viewChangeLog {
+		if v <= n.view {
+			delete(n.viewChangeLog, v)
+		}
+	}
+
+	fmt.Printf("PBFT: Node %s transitioned to view %d, primary: %s, isPrimary: %v\n",
+		n.nodeID, n.view, expectedPrimaryID, n.isPrimary)
+
+	return true, cert
+}
+
+// encodePreparedCertificate records the sequences this node had prepared in
+// the old view. It is carried in NEW_VIEW so the new primary can see which
+// digests were already voted for.
+func (n *PBFTNode) encodePreparedCertificate() []byte {
+	seqs := make([]int64, 0, len(n.prepareLog))
+	for seq, votes := range n.prepareLog {
+		if _, ok := votes[n.nodeID]; ok {
+			seqs = append(seqs, seq)
+		}
+	}
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+
+	var b strings.Builder
+	for _, seq := range seqs {
+		fmt.Fprintf(&b, "%d:%s\n", seq, n.prepareLog[seq][n.nodeID].Digest)
+	}
+	return []byte(b.String())
+}
+
+// broadcastViewChange signs and broadcasts this node's vote for view.
+func (n *PBFTNode) broadcastViewChange(view int64) {
 	payload, err := SerializeViewChange(&ViewChangeMsg{
-		NewView: newView,
+		NewView: view,
 		NodeID:  n.nodeID,
 	})
 	if err != nil {
 		fmt.Printf("Failed to serialize VIEW_CHANGE: %v\n", err)
-	} else {
-		data, err := SignMessage(n.identity, pb.ValidatorMessage_VIEW_CHANGE, payload, time.Now().UnixNano())
-		if err != nil {
-			fmt.Printf("Failed to wrap VIEW_CHANGE message: %v\n", err)
-		} else {
-			go func() {
-				ctx, cancel := context.WithTimeout(n.ctx, broadcastTimeout)
-				defer cancel()
-				if err := n.broadcaster.Broadcast(ctx, data); err != nil {
-					fmt.Printf("Failed to broadcast VIEW_CHANGE: %v\n", err)
-				}
-			}()
-		}
+		return
 	}
 
-	// Fail all pending callbacks - consensus did not complete
-	n.failPendingCallbacks("view timeout")
+	data, err := SignMessage(n.identity, pb.ValidatorMessage_VIEW_CHANGE, payload, time.Now().UnixNano())
+	if err != nil {
+		fmt.Printf("Failed to wrap VIEW_CHANGE message: %v\n", err)
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(n.ctx, broadcastTimeout)
+		defer cancel()
+		if err := n.broadcaster.Broadcast(ctx, data); err != nil {
+			fmt.Printf("Failed to broadcast VIEW_CHANGE: %v\n", err)
+		}
+	}()
+}
+
+// broadcastNewView announces a view transition to the rest of the cluster.
+func (n *PBFTNode) broadcastNewView(view int64, cert []byte) {
+	payload, err := SerializeNewView(&NewViewMsg{
+		NewView:             view,
+		NodeID:              n.nodeID,
+		PreparedCertificate: cert,
+	})
+	if err != nil {
+		fmt.Printf("Failed to serialize NEW_VIEW: %v\n", err)
+		return
+	}
+
+	data, err := SignMessage(n.identity, pb.ValidatorMessage_NEW_VIEW, payload, time.Now().UnixNano())
+	if err != nil {
+		fmt.Printf("Failed to wrap NEW_VIEW message: %v\n", err)
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(n.ctx, broadcastTimeout)
+		defer cancel()
+		if err := n.broadcaster.Broadcast(ctx, data); err != nil {
+			fmt.Printf("Failed to broadcast NEW_VIEW: %v\n", err)
+		}
+	}()
 }
 
 // HandleViewChange handles incoming VIEW_CHANGE messages from other nodes.
@@ -950,52 +1104,72 @@ func (n *PBFTNode) HandleViewChange(msg *ViewChangeMsg) error {
 	}
 	n.viewChangeLog[msg.NewView][msg.NodeID] = msg
 
-	// Check if we have 2f+1 view change messages for this new view
 	required := 2*n.f + 1
 	if required < 1 {
 		required = 1
 	}
-	current := len(n.viewChangeLog[msg.NewView])
-
 	fmt.Printf("PBFT: Node %s VIEW_CHANGE progress for view %d: %d/%d\n",
-		n.nodeID, msg.NewView, current, required)
+		n.nodeID, msg.NewView, len(n.viewChangeLog[msg.NewView]), required)
 
-	if current < required {
+	advanced, cert := n.advanceViewIfQuorum(msg.NewView)
+	becamePrimary := advanced && n.isPrimary
+	n.mu.Unlock()
+
+	if !advanced {
+		return nil
+	}
+
+	// Fail pending callbacks outside the lock — old-view consensus won't complete.
+	n.failPendingCallbacks(fmt.Sprintf("view changed to %d", msg.NewView))
+	if becamePrimary {
+		n.broadcastNewView(msg.NewView, cert)
+	}
+
+	return nil
+}
+
+// HandleNewView adopts a view announced by the primary elected for it. The
+// announcement is authenticated at the network boundary (signed envelope bound
+// to the primary's transport peer); lagging nodes use it to catch up without
+// replaying the whole VIEW_CHANGE round.
+func (n *PBFTNode) HandleNewView(msg *NewViewMsg) error {
+	n.mu.Lock()
+
+	if msg.NewView <= n.view {
 		n.mu.Unlock()
 		return nil
 	}
 
-	// Quorum reached — transition to new view
-	fmt.Printf("PBFT: Node %s has VIEW_CHANGE quorum for view %d, transitioning\n",
-		n.nodeID, msg.NewView)
+	expectedPrimary := fmt.Sprintf("node%d", msg.NewView%int64(n.totalNodes))
+	if msg.NodeID != expectedPrimary {
+		n.mu.Unlock()
+		return fmt.Errorf("NEW_VIEW for view %d from %s but primary is %s",
+			msg.NewView, msg.NodeID, expectedPrimary)
+	}
+
+	fmt.Printf("PBFT: Node %s adopting view %d announced by primary %s (%d certificate bytes)\n",
+		n.nodeID, msg.NewView, msg.NodeID, len(msg.PreparedCertificate))
 
 	n.view = msg.NewView
+	n.isPrimary = n.nodeID == expectedPrimary
+	n.viewChangeTarget = 0
 
-	// Calculate new primary
-	primaryIndex := n.view % int64(n.totalNodes)
-	expectedPrimaryID := fmt.Sprintf("node%d", primaryIndex)
-	n.isPrimary = (n.nodeID == expectedPrimaryID)
-
-	// Reset state
 	n.state = StateIdle
 	n.hasPendingClientRequest = false
+	n.requestLog = make(map[int64]*Request)
+	n.prepareLog = make(map[int64]map[string]*PrepareMsg)
+	n.commitLog = make(map[int64]map[string]*CommitMsg)
 	n.viewTimer.Reset(n.viewTimeout)
 
-	// Clean up old view change logs
 	for v := range n.viewChangeLog {
 		if v <= n.view {
 			delete(n.viewChangeLog, v)
 		}
 	}
 
-	fmt.Printf("PBFT: Node %s transitioned to view %d, primary: %s, isPrimary: %v\n",
-		n.nodeID, n.view, expectedPrimaryID, n.isPrimary)
-
 	n.mu.Unlock()
 
-	// Fail pending callbacks outside the lock — old view consensus won't complete
-	n.failPendingCallbacks("view change")
-
+	n.failPendingCallbacks(fmt.Sprintf("new view %d", msg.NewView))
 	return nil
 }
 
@@ -1061,10 +1235,11 @@ func (n *PBFTNode) HandleCheckpoint(ckpt *Checkpoint) error {
 
 // createCheckpoint creates and broadcasts a checkpoint at the given sequence.
 func (n *PBFTNode) createCheckpoint(sequence int64) {
-	// Compute state digest as hash of the sequence number.
-	digest := fmt.Sprintf("%d", sequence)
-	hash := sha256.Sum256([]byte(digest))
-	stateDigest := hex.EncodeToString(hash[:])
+	stateDigest, err := n.computeStateDigest()
+	if err != nil {
+		fmt.Printf("Failed to compute checkpoint state digest at seq %d: %v\n", sequence, err)
+		return
+	}
 
 	ckpt := &Checkpoint{
 		Sequence:    sequence,
@@ -1166,9 +1341,17 @@ func (n *PBFTNode) GetPrimary() string {
 
 // NotifyPendingRequest marks that a client request has been forwarded to the
 // primary but no consensus has started.
+//
+// Repeated notifications for the same request must not re-arm the view timer:
+// forwarders retry every few seconds, and resetting on every retry would
+// postpone the timeout forever, starving the view change.
 func (n *PBFTNode) NotifyPendingRequest() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+
+	if n.hasPendingClientRequest || n.viewChangeTarget != 0 {
+		return
+	}
 	n.hasPendingClientRequest = true
 	n.viewTimer.Reset(n.viewTimeout)
 }
@@ -1178,17 +1361,19 @@ func (n *PBFTNode) ClearPendingRequest() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.hasPendingClientRequest = false
+	n.viewChangeTarget = 0
 }
 
 // networkMessageTypeNames maps a PBFT message type to its human readable name.
 var networkMessageTypeNames = map[int32]string{
-	0: "PRE_PREPARE",
-	1: "PREPARE",
-	2: "COMMIT",
-	3: "VIEW_CHANGE",
-	4: "CHECKPOINT",
-	6: "HEARTBEAT",
-	7: "CLIENT_REQUEST",
+	0:  "PRE_PREPARE",
+	1:  "PREPARE",
+	2:  "COMMIT",
+	3:  "VIEW_CHANGE",
+	4:  "CHECKPOINT",
+	6:  "HEARTBEAT",
+	7:  "CLIENT_REQUEST",
+	10: "NEW_VIEW",
 }
 
 // networkMessageTypeName returns the human readable name of a PBFT message type.
@@ -1236,6 +1421,18 @@ func (n *PBFTNode) HandleNetworkMessage(msgType pb.ValidatorMessage_Type, data [
 			return fmt.Errorf("rejecting VIEW_CHANGE from peer %s: %w", sender, err)
 		}
 		return n.HandleViewChange(viewChangeMsg)
+	case pb.ValidatorMessage_NEW_VIEW:
+		newViewMsg, err := DeserializeNewView(payload)
+		if err != nil {
+			return fmt.Errorf("failed to deserialize new view: %w", err)
+		}
+		if newViewMsg.NodeID != verified.SenderId {
+			return fmt.Errorf("NEW_VIEW claims %s but was signed by %s", newViewMsg.NodeID, verified.SenderId)
+		}
+		if err := n.checkVoteSender(verified.SenderId, sender); err != nil {
+			return fmt.Errorf("rejecting NEW_VIEW from peer %s: %w", sender, err)
+		}
+		return n.HandleNewView(newViewMsg)
 	case pb.ValidatorMessage_CHECKPOINT:
 		ckpt, err := DeserializeCheckpoint(payload)
 		if err != nil {

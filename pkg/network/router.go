@@ -64,6 +64,7 @@ func (r *MessageRouter) RouteMessage(data []byte, senderID peer.ID) error {
 		pb.ValidatorMessage_PREPARE,
 		pb.ValidatorMessage_COMMIT,
 		pb.ValidatorMessage_VIEW_CHANGE,
+		pb.ValidatorMessage_NEW_VIEW,
 		pb.ValidatorMessage_CHECKPOINT,
 		pb.ValidatorMessage_CLIENT_REQUEST,
 		pb.ValidatorMessage_STATE_UPDATE,
@@ -107,9 +108,11 @@ func (r *MessageRouter) RouteMessage(data []byte, senderID peer.ID) error {
 		return r.pbftHandler(msg.Type, data, senderID)
 
 	case pb.ValidatorMessage_VIEW_CHANGE,
+		pb.ValidatorMessage_NEW_VIEW,
 		pb.ValidatorMessage_CHECKPOINT,
 		pb.ValidatorMessage_HEARTBEAT:
-		// Route to PBFT handler for view change, checkpoint, and heartbeat processing
+		// Route to PBFT handler for view change, new view, checkpoint, and
+		// heartbeat processing
 		if r.pbftHandler == nil {
 			return fmt.Errorf("no PBFT handler registered")
 		}

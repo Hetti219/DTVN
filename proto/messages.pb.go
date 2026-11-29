@@ -143,21 +143,23 @@ const (
 	ValidatorMessage_CLIENT_REQUEST      ValidatorMessage_Type = 7
 	ValidatorMessage_STATE_SYNC_REQUEST  ValidatorMessage_Type = 8
 	ValidatorMessage_STATE_SYNC_RESPONSE ValidatorMessage_Type = 9
+	ValidatorMessage_NEW_VIEW            ValidatorMessage_Type = 10
 )
 
 // Enum value maps for ValidatorMessage_Type.
 var (
 	ValidatorMessage_Type_name = map[int32]string{
-		0: "PRE_PREPARE",
-		1: "PREPARE",
-		2: "COMMIT",
-		3: "VIEW_CHANGE",
-		4: "CHECKPOINT",
-		5: "STATE_UPDATE",
-		6: "HEARTBEAT",
-		7: "CLIENT_REQUEST",
-		8: "STATE_SYNC_REQUEST",
-		9: "STATE_SYNC_RESPONSE",
+		0:  "PRE_PREPARE",
+		1:  "PREPARE",
+		2:  "COMMIT",
+		3:  "VIEW_CHANGE",
+		4:  "CHECKPOINT",
+		5:  "STATE_UPDATE",
+		6:  "HEARTBEAT",
+		7:  "CLIENT_REQUEST",
+		8:  "STATE_SYNC_REQUEST",
+		9:  "STATE_SYNC_RESPONSE",
+		10: "NEW_VIEW",
 	}
 	ValidatorMessage_Type_value = map[string]int32{
 		"PRE_PREPARE":         0,
@@ -170,6 +172,7 @@ var (
 		"CLIENT_REQUEST":      7,
 		"STATE_SYNC_REQUEST":  8,
 		"STATE_SYNC_RESPONSE": 9,
+		"NEW_VIEW":            10,
 	}
 )
 
@@ -614,6 +617,68 @@ func (x *PreparedProof) GetView() int64 {
 	return 0
 }
 
+// NewView is sent by the primary elected for a new view, carrying the
+// certificates it has prepared so replicas can adopt the new view.
+type NewView struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	NewView             int64                  `protobuf:"varint,1,opt,name=new_view,json=newView,proto3" json:"new_view,omitempty"`
+	NodeId              string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	PreparedCertificate []byte                 `protobuf:"bytes,3,opt,name=prepared_certificate,json=preparedCertificate,proto3" json:"prepared_certificate,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *NewView) Reset() {
+	*x = NewView{}
+	mi := &file_proto_messages_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NewView) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NewView) ProtoMessage() {}
+
+func (x *NewView) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_messages_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NewView.ProtoReflect.Descriptor instead.
+func (*NewView) Descriptor() ([]byte, []int) {
+	return file_proto_messages_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *NewView) GetNewView() int64 {
+	if x != nil {
+		return x.NewView
+	}
+	return 0
+}
+
+func (x *NewView) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *NewView) GetPreparedCertificate() []byte {
+	if x != nil {
+		return x.PreparedCertificate
+	}
+	return nil
+}
+
 // Checkpoint message for state snapshots
 type Checkpoint struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -627,7 +692,7 @@ type Checkpoint struct {
 
 func (x *Checkpoint) Reset() {
 	*x = Checkpoint{}
-	mi := &file_proto_messages_proto_msgTypes[6]
+	mi := &file_proto_messages_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -639,7 +704,7 @@ func (x *Checkpoint) String() string {
 func (*Checkpoint) ProtoMessage() {}
 
 func (x *Checkpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[6]
+	mi := &file_proto_messages_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -652,7 +717,7 @@ func (x *Checkpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Checkpoint.ProtoReflect.Descriptor instead.
 func (*Checkpoint) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{6}
+	return file_proto_messages_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Checkpoint) GetSequence() int64 {
@@ -695,7 +760,7 @@ type StateUpdate struct {
 
 func (x *StateUpdate) Reset() {
 	*x = StateUpdate{}
-	mi := &file_proto_messages_proto_msgTypes[7]
+	mi := &file_proto_messages_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -707,7 +772,7 @@ func (x *StateUpdate) String() string {
 func (*StateUpdate) ProtoMessage() {}
 
 func (x *StateUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[7]
+	mi := &file_proto_messages_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -720,7 +785,7 @@ func (x *StateUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StateUpdate.ProtoReflect.Descriptor instead.
 func (*StateUpdate) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{7}
+	return file_proto_messages_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *StateUpdate) GetTickets() []*TicketState {
@@ -754,7 +819,7 @@ type VectorClock struct {
 
 func (x *VectorClock) Reset() {
 	*x = VectorClock{}
-	mi := &file_proto_messages_proto_msgTypes[8]
+	mi := &file_proto_messages_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -766,7 +831,7 @@ func (x *VectorClock) String() string {
 func (*VectorClock) ProtoMessage() {}
 
 func (x *VectorClock) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[8]
+	mi := &file_proto_messages_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -779,7 +844,7 @@ func (x *VectorClock) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VectorClock.ProtoReflect.Descriptor instead.
 func (*VectorClock) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{8}
+	return file_proto_messages_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *VectorClock) GetClocks() map[string]uint64 {
@@ -805,7 +870,7 @@ type Request struct {
 
 func (x *Request) Reset() {
 	*x = Request{}
-	mi := &file_proto_messages_proto_msgTypes[9]
+	mi := &file_proto_messages_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -817,7 +882,7 @@ func (x *Request) String() string {
 func (*Request) ProtoMessage() {}
 
 func (x *Request) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[9]
+	mi := &file_proto_messages_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -830,7 +895,7 @@ func (x *Request) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Request.ProtoReflect.Descriptor instead.
 func (*Request) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{9}
+	return file_proto_messages_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *Request) GetRequestId() string {
@@ -897,7 +962,7 @@ type TicketState struct {
 
 func (x *TicketState) Reset() {
 	*x = TicketState{}
-	mi := &file_proto_messages_proto_msgTypes[10]
+	mi := &file_proto_messages_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -909,7 +974,7 @@ func (x *TicketState) String() string {
 func (*TicketState) ProtoMessage() {}
 
 func (x *TicketState) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[10]
+	mi := &file_proto_messages_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -922,7 +987,7 @@ func (x *TicketState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TicketState.ProtoReflect.Descriptor instead.
 func (*TicketState) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{10}
+	return file_proto_messages_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *TicketState) GetTicketId() string {
@@ -981,7 +1046,7 @@ type GossipMessage struct {
 
 func (x *GossipMessage) Reset() {
 	*x = GossipMessage{}
-	mi := &file_proto_messages_proto_msgTypes[11]
+	mi := &file_proto_messages_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -993,7 +1058,7 @@ func (x *GossipMessage) String() string {
 func (*GossipMessage) ProtoMessage() {}
 
 func (x *GossipMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[11]
+	mi := &file_proto_messages_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1006,7 +1071,7 @@ func (x *GossipMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GossipMessage.ProtoReflect.Descriptor instead.
 func (*GossipMessage) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{11}
+	return file_proto_messages_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *GossipMessage) GetMessageId() string {
@@ -1057,7 +1122,7 @@ type PeerInfo struct {
 
 func (x *PeerInfo) Reset() {
 	*x = PeerInfo{}
-	mi := &file_proto_messages_proto_msgTypes[12]
+	mi := &file_proto_messages_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1069,7 +1134,7 @@ func (x *PeerInfo) String() string {
 func (*PeerInfo) ProtoMessage() {}
 
 func (x *PeerInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[12]
+	mi := &file_proto_messages_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1082,7 +1147,7 @@ func (x *PeerInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PeerInfo.ProtoReflect.Descriptor instead.
 func (*PeerInfo) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{12}
+	return file_proto_messages_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *PeerInfo) GetPeerId() string {
@@ -1126,7 +1191,7 @@ type HealthCheck struct {
 
 func (x *HealthCheck) Reset() {
 	*x = HealthCheck{}
-	mi := &file_proto_messages_proto_msgTypes[13]
+	mi := &file_proto_messages_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1138,7 +1203,7 @@ func (x *HealthCheck) String() string {
 func (*HealthCheck) ProtoMessage() {}
 
 func (x *HealthCheck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[13]
+	mi := &file_proto_messages_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1151,7 +1216,7 @@ func (x *HealthCheck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthCheck.ProtoReflect.Descriptor instead.
 func (*HealthCheck) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{13}
+	return file_proto_messages_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *HealthCheck) GetNodeId() string {
@@ -1196,7 +1261,7 @@ type NodeStatus struct {
 
 func (x *NodeStatus) Reset() {
 	*x = NodeStatus{}
-	mi := &file_proto_messages_proto_msgTypes[14]
+	mi := &file_proto_messages_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1208,7 +1273,7 @@ func (x *NodeStatus) String() string {
 func (*NodeStatus) ProtoMessage() {}
 
 func (x *NodeStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[14]
+	mi := &file_proto_messages_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1221,7 +1286,7 @@ func (x *NodeStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeStatus.ProtoReflect.Descriptor instead.
 func (*NodeStatus) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{14}
+	return file_proto_messages_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *NodeStatus) GetIsHealthy() bool {
@@ -1273,7 +1338,7 @@ type NetworkStats struct {
 
 func (x *NetworkStats) Reset() {
 	*x = NetworkStats{}
-	mi := &file_proto_messages_proto_msgTypes[15]
+	mi := &file_proto_messages_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1285,7 +1350,7 @@ func (x *NetworkStats) String() string {
 func (*NetworkStats) ProtoMessage() {}
 
 func (x *NetworkStats) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[15]
+	mi := &file_proto_messages_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1298,7 +1363,7 @@ func (x *NetworkStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NetworkStats.ProtoReflect.Descriptor instead.
 func (*NetworkStats) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{15}
+	return file_proto_messages_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *NetworkStats) GetMessagesSent() int64 {
@@ -1348,7 +1413,7 @@ type StateSyncRequest struct {
 
 func (x *StateSyncRequest) Reset() {
 	*x = StateSyncRequest{}
-	mi := &file_proto_messages_proto_msgTypes[16]
+	mi := &file_proto_messages_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1360,7 +1425,7 @@ func (x *StateSyncRequest) String() string {
 func (*StateSyncRequest) ProtoMessage() {}
 
 func (x *StateSyncRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[16]
+	mi := &file_proto_messages_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1373,7 +1438,7 @@ func (x *StateSyncRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StateSyncRequest.ProtoReflect.Descriptor instead.
 func (*StateSyncRequest) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{16}
+	return file_proto_messages_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *StateSyncRequest) GetRequesterId() string {
@@ -1412,7 +1477,7 @@ type StateSyncResponse struct {
 
 func (x *StateSyncResponse) Reset() {
 	*x = StateSyncResponse{}
-	mi := &file_proto_messages_proto_msgTypes[17]
+	mi := &file_proto_messages_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1424,7 +1489,7 @@ func (x *StateSyncResponse) String() string {
 func (*StateSyncResponse) ProtoMessage() {}
 
 func (x *StateSyncResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[17]
+	mi := &file_proto_messages_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1437,7 +1502,7 @@ func (x *StateSyncResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StateSyncResponse.ProtoReflect.Descriptor instead.
 func (*StateSyncResponse) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{17}
+	return file_proto_messages_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *StateSyncResponse) GetResponderId() string {
@@ -1486,14 +1551,14 @@ var File_proto_messages_proto protoreflect.FileDescriptor
 
 const file_proto_messages_proto_rawDesc = "" +
 	"\n" +
-	"\x14proto/messages.proto\x12\tvalidator\"\x9a\x03\n" +
+	"\x14proto/messages.proto\x12\tvalidator\"\xa8\x03\n" +
 	"\x10ValidatorMessage\x124\n" +
 	"\x04type\x18\x01 \x01(\x0e2 .validator.ValidatorMessage.TypeR\x04type\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12\x1c\n" +
 	"\tsignature\x18\x03 \x01(\fR\tsignature\x12\x1c\n" +
 	"\ttimestamp\x18\x04 \x01(\x03R\ttimestamp\x12\x1b\n" +
 	"\tsender_id\x18\x05 \x01(\tR\bsenderId\x12#\n" +
-	"\rsender_pubkey\x18\x06 \x01(\fR\fsenderPubkey\"\xb7\x01\n" +
+	"\rsender_pubkey\x18\x06 \x01(\fR\fsenderPubkey\"\xc5\x01\n" +
 	"\x04Type\x12\x0f\n" +
 	"\vPRE_PREPARE\x10\x00\x12\v\n" +
 	"\aPREPARE\x10\x01\x12\n" +
@@ -1506,7 +1571,9 @@ const file_proto_messages_proto_rawDesc = "" +
 	"\tHEARTBEAT\x10\x06\x12\x12\n" +
 	"\x0eCLIENT_REQUEST\x10\a\x12\x16\n" +
 	"\x12STATE_SYNC_REQUEST\x10\b\x12\x17\n" +
-	"\x13STATE_SYNC_RESPONSE\x10\t\"\x82\x01\n" +
+	"\x13STATE_SYNC_RESPONSE\x10\t\x12\f\n" +
+	"\bNEW_VIEW\x10\n" +
+	"\"\x82\x01\n" +
 	"\n" +
 	"PrePrepare\x12\x12\n" +
 	"\x04view\x18\x01 \x01(\x03R\x04view\x12\x1a\n" +
@@ -1531,7 +1598,11 @@ const file_proto_messages_proto_rawDesc = "" +
 	"\rPreparedProof\x12\x1a\n" +
 	"\bsequence\x18\x01 \x01(\x03R\bsequence\x12\x16\n" +
 	"\x06digest\x18\x02 \x01(\fR\x06digest\x12\x12\n" +
-	"\x04view\x18\x03 \x01(\x03R\x04view\"\x82\x01\n" +
+	"\x04view\x18\x03 \x01(\x03R\x04view\"p\n" +
+	"\aNewView\x12\x19\n" +
+	"\bnew_view\x18\x01 \x01(\x03R\anewView\x12\x17\n" +
+	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x121\n" +
+	"\x14prepared_certificate\x18\x03 \x01(\fR\x13preparedCertificate\"\x82\x01\n" +
 	"\n" +
 	"Checkpoint\x12\x1a\n" +
 	"\bsequence\x18\x01 \x01(\x03R\bsequence\x12!\n" +
@@ -1632,7 +1703,7 @@ func file_proto_messages_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_messages_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_proto_messages_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
+var file_proto_messages_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_proto_messages_proto_goTypes = []any{
 	(TicketOperation)(0),       // 0: validator.TicketOperation
 	(State)(0),                 // 1: validator.State
@@ -1643,33 +1714,34 @@ var file_proto_messages_proto_goTypes = []any{
 	(*Commit)(nil),             // 6: validator.Commit
 	(*ViewChange)(nil),         // 7: validator.ViewChange
 	(*PreparedProof)(nil),      // 8: validator.PreparedProof
-	(*Checkpoint)(nil),         // 9: validator.Checkpoint
-	(*StateUpdate)(nil),        // 10: validator.StateUpdate
-	(*VectorClock)(nil),        // 11: validator.VectorClock
-	(*Request)(nil),            // 12: validator.Request
-	(*TicketState)(nil),        // 13: validator.TicketState
-	(*GossipMessage)(nil),      // 14: validator.GossipMessage
-	(*PeerInfo)(nil),           // 15: validator.PeerInfo
-	(*HealthCheck)(nil),        // 16: validator.HealthCheck
-	(*NodeStatus)(nil),         // 17: validator.NodeStatus
-	(*NetworkStats)(nil),       // 18: validator.NetworkStats
-	(*StateSyncRequest)(nil),   // 19: validator.StateSyncRequest
-	(*StateSyncResponse)(nil),  // 20: validator.StateSyncResponse
-	nil,                        // 21: validator.VectorClock.ClocksEntry
+	(*NewView)(nil),            // 9: validator.NewView
+	(*Checkpoint)(nil),         // 10: validator.Checkpoint
+	(*StateUpdate)(nil),        // 11: validator.StateUpdate
+	(*VectorClock)(nil),        // 12: validator.VectorClock
+	(*Request)(nil),            // 13: validator.Request
+	(*TicketState)(nil),        // 14: validator.TicketState
+	(*GossipMessage)(nil),      // 15: validator.GossipMessage
+	(*PeerInfo)(nil),           // 16: validator.PeerInfo
+	(*HealthCheck)(nil),        // 17: validator.HealthCheck
+	(*NodeStatus)(nil),         // 18: validator.NodeStatus
+	(*NetworkStats)(nil),       // 19: validator.NetworkStats
+	(*StateSyncRequest)(nil),   // 20: validator.StateSyncRequest
+	(*StateSyncResponse)(nil),  // 21: validator.StateSyncResponse
+	nil,                        // 22: validator.VectorClock.ClocksEntry
 }
 var file_proto_messages_proto_depIdxs = []int32{
 	2,  // 0: validator.ValidatorMessage.type:type_name -> validator.ValidatorMessage.Type
-	12, // 1: validator.PrePrepare.request:type_name -> validator.Request
+	13, // 1: validator.PrePrepare.request:type_name -> validator.Request
 	8,  // 2: validator.ViewChange.prepared:type_name -> validator.PreparedProof
-	13, // 3: validator.StateUpdate.tickets:type_name -> validator.TicketState
-	11, // 4: validator.StateUpdate.vector_clock:type_name -> validator.VectorClock
-	21, // 5: validator.VectorClock.clocks:type_name -> validator.VectorClock.ClocksEntry
+	14, // 3: validator.StateUpdate.tickets:type_name -> validator.TicketState
+	12, // 4: validator.StateUpdate.vector_clock:type_name -> validator.VectorClock
+	22, // 5: validator.VectorClock.clocks:type_name -> validator.VectorClock.ClocksEntry
 	0,  // 6: validator.Request.operation:type_name -> validator.TicketOperation
 	1,  // 7: validator.TicketState.state:type_name -> validator.State
-	11, // 8: validator.TicketState.vector_clock:type_name -> validator.VectorClock
-	17, // 9: validator.HealthCheck.status:type_name -> validator.NodeStatus
-	18, // 10: validator.HealthCheck.stats:type_name -> validator.NetworkStats
-	13, // 11: validator.StateSyncResponse.validated_tickets:type_name -> validator.TicketState
+	12, // 8: validator.TicketState.vector_clock:type_name -> validator.VectorClock
+	18, // 9: validator.HealthCheck.status:type_name -> validator.NodeStatus
+	19, // 10: validator.HealthCheck.stats:type_name -> validator.NetworkStats
+	14, // 11: validator.StateSyncResponse.validated_tickets:type_name -> validator.TicketState
 	12, // [12:12] is the sub-list for method output_type
 	12, // [12:12] is the sub-list for method input_type
 	12, // [12:12] is the sub-list for extension type_name
@@ -1688,7 +1760,7 @@ func file_proto_messages_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_messages_proto_rawDesc), len(file_proto_messages_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   19,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
