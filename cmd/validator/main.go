@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
 	"fmt"
 	"math/rand"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -294,6 +296,19 @@ func NewValidatorNode(cfg *Config) (*ValidatorNode, error) {
 		}
 		pbftNode.BindNodePeer(nodeID, peerID)
 	}
+
+	// Checkpoint digests must commit to the application state, not the
+	// sequence number. Encode the ticket set deterministically.
+	pbftNode.SetStateProvider(func() ([]byte, error) {
+		tickets := stateMachine.GetAllTickets()
+		sort.Slice(tickets, func(i, j int) bool { return tickets[i].ID < tickets[j].ID })
+
+		var buf bytes.Buffer
+		for _, t := range tickets {
+			fmt.Fprintf(&buf, "%s:%s\n", t.ID, t.State)
+		}
+		return buf.Bytes(), nil
+	})
 
 	// Register state notifier so waiters get event-driven notifications
 	stateMachine.RegisterHandler(func(ticket *state.Ticket, oldState, newState state.TicketState) error {
@@ -815,11 +830,17 @@ func (n *ValidatorNode) handleStateSyncRequest(payload []byte, sender peer.ID) e
 			consensusLog = append(consensusLog, ticket.ID)
 		}
 
+		var protoVC *pb.VectorClock
+		if ticket.VectorClock != nil {
+			protoVC = &pb.VectorClock{Clocks: ticket.VectorClock.GetAll()}
+		}
+
 		pbTickets = append(pbTickets, &pb.TicketState{
 			TicketId:    ticket.ID,
 			State:       protoState,
 			ValidatorId: ticket.ValidatorID,
 			LastUpdated: ticket.Timestamp,
+			VectorClock: protoVC,
 			Metadata:    ticket.Data,
 		})
 	}
@@ -888,30 +909,44 @@ func (n *ValidatorNode) handleStateSyncResponse(payload []byte, sender peer.ID) 
 		fmt.Printf("StateSync: ⚠️  Peer %s has newer state (peer seq: %d, our seq: %d)\n",
 			response.ResponderId, response.CurrentSequence, currentSeq)
 
-		// Synchronize validated tickets
-		syncedCount := 0
+		// Apply every state the responder reported through MergeState. The
+		// transition guard rejects illegal jumps, and vector clocks decide
+		// whether a terminal state is newer than what we already have.
+		tickets := make([]*state.Ticket, 0, len(response.ValidatedTickets))
 		for _, pbTicket := range response.ValidatedTickets {
-			// Check if we already have this ticket
-			if n.stateMachine.HasTicket(pbTicket.TicketId) {
+			ticketState, ok := protoToState[pbTicket.State]
+			if !ok || ticketState == state.StateIssued || ticketState == state.StatePending {
 				continue
 			}
 
-			// Only sync VALIDATED tickets (others are not consensus-approved)
-			if pbTicket.State == pb.State_VALIDATED {
-				fmt.Printf("StateSync: Syncing ticket %s from peer %s\n", pbTicket.TicketId, response.ResponderId)
-
-				// Add ticket to our state (bypassing consensus since it was already agreed upon)
-				if err := n.stateMachine.SyncTicket(pbTicket.TicketId, response.ResponderId, pbTicket.Metadata); err != nil {
-					fmt.Printf("StateSync: Failed to sync ticket %s: %v\n", pbTicket.TicketId, err)
-				} else {
-					syncedCount++
-					// Persist synced ticket to survive future restarts
-					n.persistTicket(pbTicket.TicketId)
+			vc := state.NewVectorClock(response.ResponderId)
+			if pbTicket.VectorClock != nil {
+				for nodeID, clock := range pbTicket.VectorClock.Clocks {
+					vc.Update(nodeID, clock)
 				}
+			} else {
+				vc.Update(response.ResponderId, 1)
 			}
+
+			tickets = append(tickets, &state.Ticket{
+				ID:          pbTicket.TicketId,
+				State:       ticketState,
+				Data:        pbTicket.Metadata,
+				ValidatorID: pbTicket.ValidatorId,
+				Timestamp:   pbTicket.LastUpdated,
+				VectorClock: vc,
+				Metadata:    map[string]string{"synced": "true", "synced_from": response.ResponderId},
+			})
 		}
 
-		fmt.Printf("StateSync: ✅ Synchronized %d tickets from peer %s\n", syncedCount, response.ResponderId)
+		if err := n.stateMachine.MergeState(tickets); err != nil {
+			return fmt.Errorf("failed to merge synced state: %w", err)
+		}
+		for _, ticket := range tickets {
+			n.persistTicket(ticket.ID)
+		}
+
+		fmt.Printf("StateSync: ✅ Merged %d tickets from peer %s\n", len(tickets), response.ResponderId)
 	case response.CurrentSequence == currentSeq:
 		fmt.Printf("StateSync: ✅ State is synchronized with peer %s (seq: %d)\n",
 			response.ResponderId, currentSeq)
@@ -932,30 +967,46 @@ func (n *ValidatorNode) ValidateTicket(ticketID string, data []byte) error {
 		return fmt.Errorf("ticket %s already validated", ticketID)
 	}
 
-	// Create consensus request with unique ID for callback tracking
+	return n.submitOperation("VALIDATE", ticketID, data)
+}
+
+// submitOperation proposes a ticket operation through PBFT. The primary
+// proposes directly; every other node forwards a signed CLIENT_REQUEST.
+func (n *ValidatorNode) submitOperation(operation, ticketID string, data []byte) error {
 	requestID := fmt.Sprintf("%s-%d-%s", n.nodeID, time.Now().UnixNano(), ticketID)
 	req := &consensus.Request{
 		RequestID: requestID,
 		TicketID:  ticketID,
-		Operation: "VALIDATE",
+		Operation: operation,
 		Data:      data,
 		Timestamp: time.Now().Unix(),
 		NodeID:    n.nodeID,
 	}
 
-	// If this node is the primary, propose and wait for consensus
 	if n.pbftNode.IsPrimary() {
-		return n.validateAsPrimary(requestID, ticketID, req)
+		return n.proposeAsPrimary(requestID, ticketID, operation, req)
 	}
 
-	// Non-primary nodes forward the request to all peers (primary will handle it)
-	return n.validateAsForwarder(ticketID, req)
+	return n.forwardRequest(ticketID, operation, req)
 }
 
-// validateAsPrimary proposes the validation request to consensus and waits for
-// the consensus outcome.
-func (n *ValidatorNode) validateAsPrimary(requestID, ticketID string, req *consensus.Request) error {
-	fmt.Printf("Node %s: ✅ Received validation request for ticket %s (I am primary)\n", n.nodeID, ticketID)
+// operationTargetState maps a consensus operation to the state the forwarding
+// node waits to observe after replication.
+func operationTargetState(operation string) state.TicketState {
+	switch operation {
+	case "CONSUME":
+		return state.StateConsumed
+	case "DISPUTE":
+		return state.StateDisputed
+	default:
+		return state.StateValidated
+	}
+}
+
+// proposeAsPrimary proposes an operation to consensus and waits for the
+// consensus outcome.
+func (n *ValidatorNode) proposeAsPrimary(requestID, ticketID, operation string, req *consensus.Request) error {
+	fmt.Printf("Node %s: ✅ Received %s request for ticket %s (I am primary)\n", n.nodeID, operation, ticketID)
 
 	if err := n.checkPrimaryPeerConnectivity(); err != nil {
 		return err
@@ -985,7 +1036,7 @@ func (n *ValidatorNode) validateAsPrimary(requestID, ticketID string, req *conse
 		fmt.Printf("Node %s: ✅ Consensus completed successfully for ticket %s\n", n.nodeID, ticketID)
 		return nil
 	case <-time.After(consensusTimeout):
-		return fmt.Errorf("consensus timeout: validation for ticket %s did not complete within %v", ticketID, consensusTimeout)
+		return fmt.Errorf("consensus timeout: %s for ticket %s did not complete within %v", operation, ticketID, consensusTimeout)
 	case <-n.ctx.Done():
 		return fmt.Errorf("node shutting down")
 	}
@@ -1020,11 +1071,11 @@ func consensusCallbackError(success bool, err error, ticketID string) error {
 	return fmt.Errorf("consensus failed for ticket %s", ticketID)
 }
 
-// validateAsForwarder forwards the validation request to the primary and waits
-// for the committed state to be replicated back to this node.
-func (n *ValidatorNode) validateAsForwarder(ticketID string, req *consensus.Request) error {
+// forwardRequest forwards an operation to the primary and waits for the
+// committed state to be replicated back to this node.
+func (n *ValidatorNode) forwardRequest(ticketID, operation string, req *consensus.Request) error {
 	primary := n.pbftNode.GetPrimary()
-	fmt.Printf("Node %s: 📤 Forwarding validation request for ticket %s to primary %s\n", n.nodeID, ticketID, primary)
+	fmt.Printf("Node %s: 📤 Forwarding %s request for ticket %s to primary %s\n", n.nodeID, operation, ticketID, primary)
 
 	// Wait for peers to connect (with retry)
 	peerCount, err := n.waitForPeers(primary)
@@ -1039,7 +1090,7 @@ func (n *ValidatorNode) validateAsForwarder(ticketID string, req *consensus.Requ
 		return err
 	}
 
-	return n.awaitReplicatedValidation(ticketID, msgData, peerCount)
+	return n.awaitReplicatedState(ticketID, operation, msgData, peerCount)
 }
 
 // waitForPeers waits until at least one peer is connected, retrying a few
@@ -1102,10 +1153,12 @@ func (n *ValidatorNode) broadcastClientRequest(req *consensus.Request) ([]byte, 
 	return msgData, nil
 }
 
-// awaitReplicatedValidation waits for the committed validation to be replicated
-// to this node.
-func (n *ValidatorNode) awaitReplicatedValidation(ticketID string, msgData []byte, peerCount int) error {
-	fmt.Printf("Node %s: 📤 Successfully forwarded request for ticket %s to %d peers, waiting for consensus...\n", n.nodeID, ticketID, peerCount)
+// awaitReplicatedState waits for the committed operation to be replicated to
+// this node.
+func (n *ValidatorNode) awaitReplicatedState(ticketID, operation string, msgData []byte, peerCount int) error {
+	expectedState := operationTargetState(operation)
+	fmt.Printf("Node %s: 📤 Successfully forwarded %s request for ticket %s to %d peers, waiting for consensus...\n",
+		n.nodeID, operation, ticketID, peerCount)
 
 	// Arm the PBFT view change timer for dead primary detection.
 	n.pbftNode.NotifyPendingRequest()
@@ -1114,9 +1167,10 @@ func (n *ValidatorNode) awaitReplicatedValidation(ticketID string, msgData []byt
 	stateCh := n.stateNotifier.Subscribe(ticketID)
 	defer n.stateNotifier.Unsubscribe(ticketID, stateCh)
 
-	// Check if the ticket was already validated before we subscribed (race window).
-	if ticket, err := n.stateMachine.GetTicket(ticketID); err == nil && ticket != nil && ticket.State == state.StateValidated {
-		fmt.Printf("Node %s: ✅ Ticket %s confirmed validated via consensus replication\n", n.nodeID, ticketID)
+	// Check if the ticket already reached the target state before we subscribed
+	// (race window).
+	if ticket, err := n.stateMachine.GetTicket(ticketID); err == nil && ticket != nil && ticket.State == expectedState {
+		fmt.Printf("Node %s: ✅ Ticket %s confirmed %s via consensus replication\n", n.nodeID, ticketID, expectedState)
 		n.pbftNode.ClearPendingRequest()
 		return nil
 	}
@@ -1131,7 +1185,7 @@ func (n *ValidatorNode) awaitReplicatedValidation(ticketID string, msgData []byt
 	for {
 		select {
 		case <-deadline:
-			return fmt.Errorf("consensus timeout: validation for ticket %s did not complete within %v", ticketID, consensusTimeout)
+			return fmt.Errorf("consensus timeout: %s for ticket %s did not complete within %v", operation, ticketID, consensusTimeout)
 		case <-n.ctx.Done():
 			return fmt.Errorf("node shutting down")
 		case <-retryTicker.C:
@@ -1142,8 +1196,8 @@ func (n *ValidatorNode) awaitReplicatedValidation(ticketID string, msgData []byt
 			}
 			retryCancel()
 		case newState := <-stateCh:
-			if newState == state.StateValidated {
-				fmt.Printf("Node %s: ✅ Ticket %s confirmed validated via consensus replication\n", n.nodeID, ticketID)
+			if newState == expectedState {
+				fmt.Printf("Node %s: ✅ Ticket %s confirmed %s via consensus replication\n", n.nodeID, ticketID, expectedState)
 				n.pbftNode.ClearPendingRequest()
 				return nil
 			}
@@ -1152,11 +1206,26 @@ func (n *ValidatorNode) awaitReplicatedValidation(ticketID string, msgData []byt
 }
 
 func (n *ValidatorNode) ConsumeTicket(ticketID string) error {
-	return n.stateMachine.ConsumeTicket(ticketID, n.nodeID)
+	ticket, err := n.stateMachine.GetTicket(ticketID)
+	if err != nil {
+		return err
+	}
+	if ticket.State != state.StateValidated {
+		return fmt.Errorf("ticket %s is not validated (current state: %s)", ticketID, ticket.State)
+	}
+	return n.submitOperation("CONSUME", ticketID, nil)
 }
 
 func (n *ValidatorNode) DisputeTicket(ticketID string) error {
-	return n.stateMachine.DisputeTicket(ticketID, n.nodeID)
+	ticket, err := n.stateMachine.GetTicket(ticketID)
+	if err != nil {
+		return err
+	}
+	if ticket.State != state.StateValidated {
+		return fmt.Errorf("cannot dispute ticket %s in state %s: only a VALIDATED ticket can be disputed",
+			ticketID, ticket.State)
+	}
+	return n.submitOperation("DISPUTE", ticketID, nil)
 }
 
 func (n *ValidatorNode) GetTicket(ticketID string) (interface{}, error) {
@@ -1355,8 +1424,8 @@ func (n *ValidatorNode) loadTicketsFromStore() {
 		}
 	}
 
-	if err := n.stateMachine.MergeState(tickets); err != nil {
-		fmt.Printf("Node %s: ⚠️  Failed to merge stored tickets: %v\n", n.nodeID, err)
+	if err := n.stateMachine.RestoreState(tickets); err != nil {
+		fmt.Printf("Node %s: ⚠️  Failed to restore stored tickets: %v\n", n.nodeID, err)
 		return
 	}
 
