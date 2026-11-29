@@ -87,6 +87,18 @@ func GenerateDeterministicKey(nodeID string) (crypto.PrivKey, error) {
 	return privKey, nil
 }
 
+// DeterministicPeerID returns the libp2p peer ID that a node with the given
+// node ID will use. Host keys are deterministic, so every node in the cluster
+// can compute this mapping locally and bind a claimed node ID to the transport
+// peer that is allowed to speak for it.
+func DeterministicPeerID(nodeID string) (peer.ID, error) {
+	key, err := GenerateDeterministicKey(nodeID)
+	if err != nil {
+		return "", err
+	}
+	return peer.IDFromPrivateKey(key)
+}
+
 // deterministicReader implements io.Reader using a fixed seed
 type deterministicReader struct {
 	seed []byte

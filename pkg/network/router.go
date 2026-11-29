@@ -23,8 +23,9 @@ type PBFTHandler func(msgType pb.ValidatorMessage_Type, payload []byte, sender p
 // StateHandler processes state synchronization messages
 type StateHandler func(update *pb.StateUpdate) error
 
-// StateSyncHandler processes state sync messages (request/response)
-type StateSyncHandler func(msgType pb.ValidatorMessage_Type, payload []byte) error
+// StateSyncHandler processes state sync messages (request/response).
+// The sender is the authenticated libp2p peer that delivered the message.
+type StateSyncHandler func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error
 
 // NewMessageRouter creates a new message router
 func NewMessageRouter() *MessageRouter {
@@ -120,7 +121,7 @@ func (r *MessageRouter) RouteMessage(data []byte, senderID peer.ID) error {
 		if r.stateSyncHandler == nil {
 			return fmt.Errorf("no state sync handler registered")
 		}
-		return r.stateSyncHandler(msg.Type, msg.Payload)
+		return r.stateSyncHandler(msg.Type, msg.Payload, senderID)
 
 	default:
 		return fmt.Errorf("unknown message type: %v from peer %s", msg.Type, senderID)

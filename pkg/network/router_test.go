@@ -79,8 +79,10 @@ func TestRegisterHandlers(t *testing.T) {
 		router := NewMessageRouter()
 
 		called := false
-		handler := func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		var receivedSender peer.ID
+		handler := func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			called = true
+			receivedSender = sender
 			return nil
 		}
 
@@ -88,8 +90,9 @@ func TestRegisterHandlers(t *testing.T) {
 		assert.NotNil(t, router.stateSyncHandler)
 
 		// Test handler
-		require.NoError(t, router.stateSyncHandler(pb.ValidatorMessage_STATE_SYNC_REQUEST, []byte("test")))
+		require.NoError(t, router.stateSyncHandler(pb.ValidatorMessage_STATE_SYNC_REQUEST, []byte("test"), peer.ID("peer-A")))
 		assert.True(t, called)
+		assert.Equal(t, peer.ID("peer-A"), receivedSender)
 	})
 
 	t.Run("ReplaceHandlers", func(t *testing.T) {
@@ -231,9 +234,11 @@ func TestRouteMessage(t *testing.T) {
 		router := NewMessageRouter()
 
 		receivedType := pb.ValidatorMessage_Type(-1)
+		var receivedSender peer.ID
 
-		router.RegisterStateSyncHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterStateSyncHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
+			receivedSender = sender
 			return nil
 		})
 
@@ -242,6 +247,7 @@ func TestRouteMessage(t *testing.T) {
 		err = router.RouteMessage(data, senderID)
 		require.NoError(t, err)
 		assert.Equal(t, pb.ValidatorMessage_STATE_SYNC_REQUEST, receivedType)
+		assert.Equal(t, senderID, receivedSender)
 	})
 
 	t.Run("RouteStateSyncResponse", func(t *testing.T) {
@@ -249,7 +255,7 @@ func TestRouteMessage(t *testing.T) {
 
 		receivedType := pb.ValidatorMessage_Type(-1)
 
-		router.RegisterStateSyncHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterStateSyncHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
 			return nil
 		})
