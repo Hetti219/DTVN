@@ -10,6 +10,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/Hetti219/DTVN/internal/crypto"
+	"github.com/Hetti219/DTVN/pkg/consensus"
+	"github.com/Hetti219/DTVN/pkg/gossip"
 	"github.com/Hetti219/DTVN/pkg/network"
 	"github.com/Hetti219/DTVN/pkg/state"
 	pb "github.com/Hetti219/DTVN/proto"
@@ -101,6 +103,57 @@ func TestConsumeAndDisputeThroughConsensus(t *testing.T) {
 	ticket, err = node.stateMachine.GetTicket("TICKET-002")
 	require.NoError(t, err)
 	assert.Equal(t, state.StateDisputed, ticket.State)
+}
+
+// TestGossipHandlerAppliesSignedStateUpdates verifies that the gossip receive
+// path verifies the inner signed envelope and applies state, and that an
+// unsigned payload is ignored.
+func TestGossipHandlerAppliesSignedStateUpdates(t *testing.T) {
+	node := newTestValidatorNode(t, 1)
+
+	stateUpdate := &pb.StateUpdate{
+		Tickets: []*pb.TicketState{{
+			TicketId:    "TICKET-999",
+			State:       pb.State_VALIDATED,
+			ValidatorId: "node0",
+			LastUpdated: time.Now().Unix(),
+		}},
+		NodeId: "node0",
+	}
+	payload, err := proto.Marshal(stateUpdate)
+	require.NoError(t, err)
+	signed, err := consensus.SignMessage(node.identity, pb.ValidatorMessage_STATE_UPDATE, payload, time.Now().Unix())
+	require.NoError(t, err)
+
+	require.NoError(t, node.gossipEngine.ReceiveMessage(&gossip.Message{
+		ID: "gossip-valid", Payload: signed, TTL: 5, Timestamp: time.Now().Unix(),
+	}))
+
+	ticket, err := node.stateMachine.GetTicket("TICKET-999")
+	require.NoError(t, err)
+	assert.Equal(t, state.StateValidated, ticket.State)
+
+	// An unsigned payload must not be applied.
+	forgedUpdate := &pb.StateUpdate{
+		Tickets: []*pb.TicketState{{
+			TicketId:    "TICKET-FORGED",
+			State:       pb.State_VALIDATED,
+			ValidatorId: "node0",
+			LastUpdated: time.Now().Unix(),
+		}},
+		NodeId: "node0",
+	}
+	forgedPayload, err := proto.Marshal(forgedUpdate)
+	require.NoError(t, err)
+	forged, err := proto.Marshal(&pb.ValidatorMessage{
+		Type:    pb.ValidatorMessage_STATE_UPDATE,
+		Payload: forgedPayload,
+	})
+	require.NoError(t, err)
+	require.NoError(t, node.gossipEngine.ReceiveMessage(&gossip.Message{
+		ID: "gossip-forged", Payload: forged, TTL: 5, Timestamp: time.Now().Unix(),
+	}))
+	assert.False(t, node.stateMachine.HasTicket("TICKET-FORGED"), "unsigned gossip must not mutate state")
 }
 
 // TestStateSyncAppliesTerminalStates verifies that a state-sync response can

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -330,16 +331,33 @@ func (p *P2PHost) Broadcast(ctx context.Context, data []byte) error {
 	wg.Wait()
 	close(errChan)
 
+	errs := make([]error, 0, peerCount)
+	for err := range errChan {
+		errs = append(errs, err)
+	}
+
 	// Log success summary
 	if peerCount > 0 {
 		fmt.Printf("P2P: ✅ Successfully broadcast to %d/%d peer(s)\n", successCount.Load(), peerCount)
 	}
 
-	// Return first error if any
-	for err := range errChan {
-		return err
+	return broadcastResult(int(successCount.Load()), peerCount, errs)
+}
+
+// broadcastResult converts per-peer send outcomes into the Broadcast return
+// value. A partial failure is not a total failure: callers only need an error
+// when no peer received the message.
+func broadcastResult(successes, total int, errs []error) error {
+	if len(errs) == 0 {
+		return nil
 	}
 
+	joined := errors.Join(errs...)
+	if successes == 0 {
+		return fmt.Errorf("broadcast failed for all %d peer(s): %w", total, joined)
+	}
+
+	fmt.Printf("P2P: ⚠️  Broadcast partially failed (%d/%d succeeded): %v\n", successes, total, joined)
 	return nil
 }
 

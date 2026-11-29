@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -612,6 +613,17 @@ func TestBroadcast(t *testing.T) {
 			t.Logf("Broadcast error (expected in some test environments): %v", err)
 		}
 	})
+}
+
+// TestBroadcastPartialFailureIsNotTotalFailure verifies that a broadcast only
+// reports an error when every peer failed.
+func TestBroadcastPartialFailureIsNotTotalFailure(t *testing.T) {
+	partial := broadcastResult(1, 2, []error{errors.New("peer down")})
+	assert.NoError(t, partial, "one successful peer makes the broadcast a partial success")
+
+	total := broadcastResult(0, 2, []error{errors.New("peer-a down"), errors.New("peer-b down")})
+	require.Error(t, total)
+	assert.Contains(t, total.Error(), "all 2 peer")
 }
 
 // TestSendTo tests the SendTo method

@@ -18,6 +18,7 @@ message ValidatorMessage {
     STATE_SYNC_REQUEST = 8;
     STATE_SYNC_RESPONSE = 9;
     NEW_VIEW = 10;
+    GOSSIP = 11;
   }
   Type type = 1;
   bytes payload = 2;

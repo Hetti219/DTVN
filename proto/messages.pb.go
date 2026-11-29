@@ -144,6 +144,7 @@ const (
 	ValidatorMessage_STATE_SYNC_REQUEST  ValidatorMessage_Type = 8
 	ValidatorMessage_STATE_SYNC_RESPONSE ValidatorMessage_Type = 9
 	ValidatorMessage_NEW_VIEW            ValidatorMessage_Type = 10
+	ValidatorMessage_GOSSIP              ValidatorMessage_Type = 11
 )
 
 // Enum value maps for ValidatorMessage_Type.
@@ -160,6 +161,7 @@ var (
 		8:  "STATE_SYNC_REQUEST",
 		9:  "STATE_SYNC_RESPONSE",
 		10: "NEW_VIEW",
+		11: "GOSSIP",
 	}
 	ValidatorMessage_Type_value = map[string]int32{
 		"PRE_PREPARE":         0,
@@ -173,6 +175,7 @@ var (
 		"STATE_SYNC_REQUEST":  8,
 		"STATE_SYNC_RESPONSE": 9,
 		"NEW_VIEW":            10,
+		"GOSSIP":              11,
 	}
 )
 
@@ -1551,14 +1554,14 @@ var File_proto_messages_proto protoreflect.FileDescriptor
 
 const file_proto_messages_proto_rawDesc = "" +
 	"\n" +
-	"\x14proto/messages.proto\x12\tvalidator\"\xa8\x03\n" +
+	"\x14proto/messages.proto\x12\tvalidator\"\xb4\x03\n" +
 	"\x10ValidatorMessage\x124\n" +
 	"\x04type\x18\x01 \x01(\x0e2 .validator.ValidatorMessage.TypeR\x04type\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12\x1c\n" +
 	"\tsignature\x18\x03 \x01(\fR\tsignature\x12\x1c\n" +
 	"\ttimestamp\x18\x04 \x01(\x03R\ttimestamp\x12\x1b\n" +
 	"\tsender_id\x18\x05 \x01(\tR\bsenderId\x12#\n" +
-	"\rsender_pubkey\x18\x06 \x01(\fR\fsenderPubkey\"\xc5\x01\n" +
+	"\rsender_pubkey\x18\x06 \x01(\fR\fsenderPubkey\"\xd1\x01\n" +
 	"\x04Type\x12\x0f\n" +
 	"\vPRE_PREPARE\x10\x00\x12\v\n" +
 	"\aPREPARE\x10\x01\x12\n" +
@@ -1573,7 +1576,9 @@ const file_proto_messages_proto_rawDesc = "" +
 	"\x12STATE_SYNC_REQUEST\x10\b\x12\x17\n" +
 	"\x13STATE_SYNC_RESPONSE\x10\t\x12\f\n" +
 	"\bNEW_VIEW\x10\n" +
-	"\"\x82\x01\n" +
+	"\x12\n" +
+	"\n" +
+	"\x06GOSSIP\x10\v\"\x82\x01\n" +
 	"\n" +
 	"PrePrepare\x12\x12\n" +
 	"\x04view\x18\x01 \x01(\x03R\x04view\x12\x1a\n" +

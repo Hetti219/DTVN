@@ -1,6 +1,7 @@
 package gossip
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -421,6 +422,37 @@ func TestBloomFilter(t *testing.T) {
 		hashes := bf.getHashes("test")
 		assert.Equal(t, bf.hashCount, len(hashes))
 	})
+}
+
+// TestBloomFilterSizingUsesFPRate verifies that the requested false-positive
+// rate drives the bit-array size instead of being ignored.
+func TestBloomFilterSizingUsesFPRate(t *testing.T) {
+	dense := NewBloomFilter(1000, 0.01)
+	sparse := NewBloomFilter(1000, 0.1)
+
+	assert.Greater(t, dense.size, sparse.size,
+		"a lower false-positive rate must require more bits")
+	assert.GreaterOrEqual(t, dense.hashCount, 1)
+	assert.GreaterOrEqual(t, sparse.hashCount, 1)
+}
+
+// TestBloomFilterRebuildsOnEviction verifies that evicted keys are eventually
+// removed from the bloom filter instead of accumulating forever.
+func TestBloomFilterRebuildsOnEviction(t *testing.T) {
+	cache := NewMessageCache(2)
+
+	for i := 0; i < 10; i++ {
+		cache.Add(&Message{
+			ID:        fmt.Sprintf("msg-%d", i),
+			Payload:   []byte("test"),
+			TTL:       10,
+			Timestamp: time.Now().Unix(),
+		})
+	}
+
+	assert.Equal(t, 2, cache.Size())
+	assert.LessOrEqual(t, cache.bloom.Count(), cache.Size(),
+		"the bloom filter must be rebuilt so it does not retain evicted keys")
 }
 
 // TestConcurrentAccess tests thread safety

@@ -7,18 +7,18 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/Hetti219/DTVN/proto"
 )
 
 const (
 	// DefaultTTL is the default time-to-live for gossip messages
 	DefaultTTL = 10
-	// AntiEntropyInterval is how often anti-entropy runs
-	AntiEntropyInterval = 5 * time.Second
 	// MessageCacheSize is the size of the message cache
 	MessageCacheSize = 10000
 	// BloomFilterFPRate is the false positive rate for bloom filters
@@ -103,9 +103,6 @@ func (g *GossipEngine) Start() {
 	// Start message processing goroutine
 	go g.processMessages()
 
-	// Start anti-entropy goroutine
-	go g.antiEntropyLoop()
-
 	// Start fanout adjuster
 	go g.adjustFanout()
 
@@ -139,6 +136,40 @@ func (g *GossipEngine) Publish(payload []byte) error {
 	}
 
 	return nil
+}
+
+// ReceivePayload handles an inbound gossip payload from a peer. The payload is
+// normally a serialized GossipMessage proto (produced by serializeMessage); a
+// bare application payload is accepted as a fallback for direct callers and
+// older senders.
+func (g *GossipEngine) ReceivePayload(payload []byte, sender peer.ID) error {
+	gm := &pb.GossipMessage{}
+	if err := proto.Unmarshal(payload, gm); err != nil || (gm.MessageId == "" && len(gm.Payload) == 0) {
+		return g.ReceiveMessage(&Message{
+			ID:        generateMessageID(payload),
+			Payload:   payload,
+			TTL:       DefaultTTL,
+			SeenBy:    []string{},
+			Timestamp: time.Now().UnixNano(),
+		})
+	}
+
+	msgID := gm.MessageId
+	if msgID == "" {
+		msgID = generateMessageID(gm.Payload)
+	}
+	ttl := gm.Ttl
+	if ttl <= 0 {
+		ttl = DefaultTTL
+	}
+
+	return g.ReceiveMessage(&Message{
+		ID:        msgID,
+		Payload:   gm.Payload,
+		TTL:       ttl,
+		SeenBy:    append([]string(nil), gm.SeenBy...),
+		Timestamp: gm.Timestamp,
+	})
 }
 
 // ReceiveMessage handles incoming gossip messages
@@ -199,6 +230,20 @@ func (g *GossipEngine) processMessages() {
 	}
 }
 
+// currentFanout returns the current fanout under lock.
+func (g *GossipEngine) currentFanout() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.fanout
+}
+
+// setFanout sets the fanout under lock.
+func (g *GossipEngine) setFanout(f int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.fanout = f
+}
+
 // disseminateMessage sends a message to random peers (push gossip)
 func (g *GossipEngine) disseminateMessage(msg *Message) {
 	peers := g.peers.GetPeers()
@@ -207,9 +252,15 @@ func (g *GossipEngine) disseminateMessage(msg *Message) {
 	}
 
 	// Calculate fanout (min of configured fanout and available peers)
-	fanout := g.fanout
+	fanout := g.currentFanout()
 	if fanout > len(peers) {
 		fanout = len(peers)
+	}
+
+	data, err := serializeMessage(msg)
+	if err != nil {
+		fmt.Printf("Failed to serialize gossip message %s: %v\n", msg.ID, err)
+		return
 	}
 
 	// Select random peers
@@ -217,9 +268,6 @@ func (g *GossipEngine) disseminateMessage(msg *Message) {
 
 	// Send to selected peers
 	for _, peerID := range selectedPeers {
-		// Serialize message (in production, use protobuf)
-		data := serializeMessage(msg)
-
 		go func(pid peer.ID) {
 			ctx, cancel := context.WithTimeout(g.ctx, 5*time.Second)
 			defer cancel()
@@ -228,47 +276,6 @@ func (g *GossipEngine) disseminateMessage(msg *Message) {
 				fmt.Printf("Failed to send message to peer %s: %v\n", pid, err)
 			}
 		}(peerID)
-	}
-}
-
-// antiEntropyLoop periodically reconciles with random peers
-func (g *GossipEngine) antiEntropyLoop() {
-	ticker := time.NewTicker(AntiEntropyInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-g.ctx.Done():
-			return
-		case <-ticker.C:
-			g.performAntiEntropy()
-		}
-	}
-}
-
-// performAntiEntropy performs anti-entropy with a random peer
-func (g *GossipEngine) performAntiEntropy() {
-	peers := g.peers.GetPeers()
-	if len(peers) == 0 {
-		return
-	}
-
-	// Select a random peer
-	randomPeer := peers[rand.Intn(len(peers))] // #nosec G404 -- non-cryptographic random used for peer selection
-
-	// Get message digests from cache
-	digests := g.cache.GetDigests()
-
-	// Exchange digests
-	// request missing messages from the peer
-	ctx, cancel := context.WithTimeout(g.ctx, 10*time.Second)
-	defer cancel()
-
-	// Serialize digests
-	data := serializeDigests(digests)
-
-	if err := g.peers.SendMessage(ctx, randomPeer, data); err != nil {
-		fmt.Printf("Anti-entropy failed with peer %s: %v\n", randomPeer, err)
 	}
 }
 
@@ -292,9 +299,7 @@ func (g *GossipEngine) adjustFanout() {
 				newFanout = 10 // Maximum fanout
 			}
 
-			g.mu.Lock()
-			g.fanout = newFanout
-			g.mu.Unlock()
+			g.setFanout(newFanout)
 		}
 	}
 }
@@ -409,15 +414,33 @@ func selectRandomPeers(peers []peer.ID, n int) []peer.ID {
 	return shuffled[:n]
 }
 
-// serializeMessage serializes a message (simplified)
-func serializeMessage(msg *Message) []byte {
-	// In production, use protobuf
-	// For now, return payload with header
-	return msg.Payload
-}
+// serializeMessage wraps a gossip message in a GOSSIP ValidatorMessage.
+//
+// The outer envelope is deliberately unsigned: a relaying node cannot re-sign
+// the origin's message, so authenticity lives in the application payload
+// inside the GossipMessage (e.g. a signed STATE_UPDATE), which the receiving
+// handler verifies before applying it.
+func serializeMessage(msg *Message) ([]byte, error) {
+	gm := &pb.GossipMessage{
+		MessageId: msg.ID,
+		Payload:   msg.Payload,
+		Ttl:       msg.TTL,
+		SeenBy:    msg.SeenBy,
+		Timestamp: msg.Timestamp,
+	}
 
-// serializeDigests serializes message digests (simplified)
-func serializeDigests(digests []string) []byte {
-	// In production, use protobuf
-	return []byte(strings.Join(digests, ","))
+	gossipPayload, err := proto.Marshal(gm)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal GossipMessage: %w", err)
+	}
+
+	envelope, err := proto.Marshal(&pb.ValidatorMessage{
+		Type:    pb.ValidatorMessage_GOSSIP,
+		Payload: gossipPayload,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal ValidatorMessage: %w", err)
+	}
+
+	return envelope, nil
 }
