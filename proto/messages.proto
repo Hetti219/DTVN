@@ -23,6 +23,7 @@ message ValidatorMessage {
   bytes signature = 3;
   int64 timestamp = 4;
   string sender_id = 5;
+  bytes sender_pubkey = 6;  // Ed25519 public key of the signing node
 }
 
 // PrePrepare message from primary/leader node
@@ -91,6 +92,7 @@ message Request {
   bytes ticket_data = 4;
   int64 timestamp = 5;
   bytes client_signature = 6;
+  string node_id = 7;  // Originating node ID
 }
 
 // TicketOperation defines the operation type

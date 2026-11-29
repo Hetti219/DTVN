@@ -7,9 +7,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"sync/atomic"
+
+	internalcrypto "github.com/Hetti219/DTVN/internal/crypto"
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -70,11 +71,9 @@ type Config struct {
 
 func GenerateDeterministicKey(nodeID string) (crypto.PrivKey, error) {
 
-	salt := os.Getenv("DTVN_KEY_SEED")
-	if salt == "" {
-		salt = "dtvn-validator-key-v1" // only for testing
-	}
-	seed := sha256.Sum256([]byte(salt + nodeID))
+	// The libp2p host key is intentionally deterministic (stable peer IDs).
+	// Consensus signing keys must never use this seed — see crypto.Identity.
+	seed := sha256.Sum256([]byte(internalcrypto.ClusterKeySeed() + nodeID))
 
 	// Generate Ed25519 key from the deterministic seed
 	// Ed25519 keys are derived from a 32-byte seed
@@ -86,6 +85,18 @@ func GenerateDeterministicKey(nodeID string) (crypto.PrivKey, error) {
 	}
 
 	return privKey, nil
+}
+
+// DeterministicPeerID returns the libp2p peer ID that a node with the given
+// node ID will use. Host keys are deterministic, so every node in the cluster
+// can compute this mapping locally and bind a claimed node ID to the transport
+// peer that is allowed to speak for it.
+func DeterministicPeerID(nodeID string) (peer.ID, error) {
+	key, err := GenerateDeterministicKey(nodeID)
+	if err != nil {
+		return "", err
+	}
+	return peer.IDFromPrivateKey(key)
 }
 
 // deterministicReader implements io.Reader using a fixed seed

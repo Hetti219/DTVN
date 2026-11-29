@@ -1,4 +1,4 @@
-.PHONY: all build clean test test-coverage test-unit test-integration integration-test run-validator run-simulator help
+.PHONY: all build clean test test-coverage test-unit test-integration integration-test run-validator run-simulator help proto fmt lint tidy
 
 # Variables
 BINARY_NAME=validator

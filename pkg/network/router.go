@@ -16,14 +16,16 @@ type MessageRouter struct {
 	stateSyncHandler StateSyncHandler
 }
 
-// PBFTHandler processes PBFT consensus messages
-type PBFTHandler func(msgType pb.ValidatorMessage_Type, payload []byte) error
+// PBFTHandler processes PBFT consensus messages.
+// The sender is the authenticated libp2p peer that delivered the message.
+type PBFTHandler func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error
 
 // StateHandler processes state synchronization messages
 type StateHandler func(update *pb.StateUpdate) error
 
-// StateSyncHandler processes state sync messages (request/response)
-type StateSyncHandler func(msgType pb.ValidatorMessage_Type, payload []byte) error
+// StateSyncHandler processes state sync messages (request/response).
+// The sender is the authenticated libp2p peer that delivered the message.
+type StateSyncHandler func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error
 
 // NewMessageRouter creates a new message router
 func NewMessageRouter() *MessageRouter {
@@ -53,6 +55,25 @@ func (r *MessageRouter) RouteMessage(data []byte, senderID peer.ID) error {
 		return fmt.Errorf("failed to deserialize message from peer %s: %w", senderID, err)
 	}
 
+	// Verify the sender's signature before dispatching anything that affects
+	// consensus or replicated state. Heartbeats carry no state and stay
+	// unverified. STATE_UPDATE is verified here so forged replication
+	// broadcasts are rejected at the boundary (Wave 4 owns the gossip path).
+	switch msg.Type {
+	case pb.ValidatorMessage_PRE_PREPARE,
+		pb.ValidatorMessage_PREPARE,
+		pb.ValidatorMessage_COMMIT,
+		pb.ValidatorMessage_VIEW_CHANGE,
+		pb.ValidatorMessage_CHECKPOINT,
+		pb.ValidatorMessage_CLIENT_REQUEST,
+		pb.ValidatorMessage_STATE_UPDATE,
+		pb.ValidatorMessage_STATE_SYNC_REQUEST,
+		pb.ValidatorMessage_STATE_SYNC_RESPONSE:
+		if _, err := consensus.VerifyMessage(data); err != nil {
+			return fmt.Errorf("invalid signed message from peer %s: %w", senderID, err)
+		}
+	}
+
 	// Route based on message type
 	switch msg.Type {
 	case pb.ValidatorMessage_PRE_PREPARE,
@@ -62,7 +83,7 @@ func (r *MessageRouter) RouteMessage(data []byte, senderID peer.ID) error {
 		if r.pbftHandler == nil {
 			return fmt.Errorf("no PBFT handler registered")
 		}
-		return r.pbftHandler(msg.Type, msg.Payload)
+		return r.pbftHandler(msg.Type, data, senderID)
 
 	case pb.ValidatorMessage_STATE_UPDATE:
 		// Route to state handler
@@ -83,7 +104,7 @@ func (r *MessageRouter) RouteMessage(data []byte, senderID peer.ID) error {
 		if r.pbftHandler == nil {
 			return fmt.Errorf("no PBFT handler registered")
 		}
-		return r.pbftHandler(msg.Type, msg.Payload)
+		return r.pbftHandler(msg.Type, data, senderID)
 
 	case pb.ValidatorMessage_VIEW_CHANGE,
 		pb.ValidatorMessage_CHECKPOINT,
@@ -92,7 +113,7 @@ func (r *MessageRouter) RouteMessage(data []byte, senderID peer.ID) error {
 		if r.pbftHandler == nil {
 			return fmt.Errorf("no PBFT handler registered")
 		}
-		return r.pbftHandler(msg.Type, msg.Payload)
+		return r.pbftHandler(msg.Type, data, senderID)
 
 	case pb.ValidatorMessage_STATE_SYNC_REQUEST,
 		pb.ValidatorMessage_STATE_SYNC_RESPONSE:
@@ -100,7 +121,7 @@ func (r *MessageRouter) RouteMessage(data []byte, senderID peer.ID) error {
 		if r.stateSyncHandler == nil {
 			return fmt.Errorf("no state sync handler registered")
 		}
-		return r.stateSyncHandler(msg.Type, msg.Payload)
+		return r.stateSyncHandler(msg.Type, msg.Payload, senderID)
 
 	default:
 		return fmt.Errorf("unknown message type: %v from peer %s", msg.Type, senderID)

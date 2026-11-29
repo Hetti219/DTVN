@@ -1,13 +1,19 @@
 package consensus
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Hetti219/DTVN/internal/crypto"
+	pb "github.com/Hetti219/DTVN/proto"
 )
 
 // MockBroadcaster implements MessageBroadcaster for testing
@@ -362,6 +368,10 @@ func TestMessageHandling(t *testing.T) {
 		require.NoError(t, err)
 		defer node.Close()
 
+		// Production nodes pre-bind every node ID to its deterministic
+		// transport peer at startup.
+		node.BindNodePeer("node0", peer.ID("peer-A"))
+
 		node.Start()
 
 		req := &Request{
@@ -378,6 +388,10 @@ func TestMessageHandling(t *testing.T) {
 			Sequence: 1,
 			Digest:   digest,
 			Request:  req,
+			// In production HandleNetworkMessage fills this from the
+			// verified envelope; direct unit-test calls set it explicitly.
+			SenderID:   "node0",
+			SenderPeer: "peer-A",
 		}
 
 		err = node.handlePrePrepare(prePrepare)
@@ -413,11 +427,14 @@ func TestMessageHandling(t *testing.T) {
 		}
 		node.mu.Unlock()
 
+		node.BindNodePeer("node0", peer.ID("peer-A"))
+
 		prepare := &PrepareMsg{
-			View:     0,
-			Sequence: 1,
-			Digest:   "test-digest",
-			NodeID:   "node0",
+			View:       0,
+			Sequence:   1,
+			Digest:     "test-digest",
+			NodeID:     "node0",
+			SenderPeer: "peer-A",
 		}
 
 		err = node.HandlePrepare(prepare)
@@ -453,11 +470,14 @@ func TestMessageHandling(t *testing.T) {
 		}
 		node.mu.Unlock()
 
+		node.BindNodePeer("node0", peer.ID("peer-A"))
+
 		commit := &CommitMsg{
-			View:     0,
-			Sequence: 1,
-			Digest:   "test-digest",
-			NodeID:   "node0",
+			View:       0,
+			Sequence:   1,
+			Digest:     "test-digest",
+			NodeID:     "node0",
+			SenderPeer: "peer-A",
 		}
 
 		err = node.HandleCommit(commit)
@@ -536,6 +556,83 @@ func TestMessageHandling(t *testing.T) {
 	})
 }
 
+// TestPrepareQuorumRequiresMatchingDigest verifies that only votes whose
+// digest matches the expected digest count toward quorum.
+func TestPrepareQuorumRequiresMatchingDigest(t *testing.T) {
+	node := newAuthTestNode(t, "node0", 4, true)
+
+	// Three PREPAREs, but for two different digests.
+	node.mu.Lock()
+	node.prepareLog[1] = map[string]*PrepareMsg{
+		"node1": {View: 0, Sequence: 1, Digest: "digest-a", NodeID: "node1"},
+		"node2": {View: 0, Sequence: 1, Digest: "digest-a", NodeID: "node2"},
+		"node3": {View: 0, Sequence: 1, Digest: "digest-b", NodeID: "node3"},
+	}
+	node.mu.Unlock()
+
+	assert.False(t, node.checkPrepareQuorum(1, "digest-a"),
+		"votes for a different digest must not count toward quorum")
+}
+
+func TestHandlePrePrepareRejectsNonPrimary(t *testing.T) {
+	// View 0 with 4 nodes elects node0; anything else claiming to
+	// propose must be rejected even with a valid digest.
+	node := newAuthTestNode(t, "node0", 4, true)
+
+	req := &Request{
+		RequestID: "req-1", TicketID: "TICKET-001",
+		Operation: "VALIDATE", Timestamp: 1,
+	}
+	digest := node.computeDigest(req)
+
+	msg := &PrePrepareMsg{
+		View: 0, Sequence: 1, Digest: digest, Request: req,
+		SenderID: "node9", SenderPeer: "peer-Z",
+	}
+
+	err := node.handlePrePrepare(msg)
+	assert.Error(t, err, "a non-primary must not be able to propose")
+	assert.Contains(t, err.Error(), "node0")
+}
+
+func TestHandlePrePrepareAcceptsElectedPrimary(t *testing.T) {
+	node := newAuthTestNode(t, "node0", 4, true)
+
+	req := &Request{
+		RequestID: "req-1", TicketID: "TICKET-001",
+		Operation: "VALIDATE", Timestamp: 1,
+	}
+	digest := node.computeDigest(req)
+
+	msg := &PrePrepareMsg{
+		View: 0, Sequence: 1, Digest: digest, Request: req,
+		SenderID: "node0", SenderPeer: "peer-A",
+	}
+
+	err := node.handlePrePrepare(msg)
+	assert.NoError(t, err)
+	node.mu.RLock()
+	assert.Equal(t, StatePrepare, node.state)
+	node.mu.RUnlock()
+}
+
+func TestSerializePrePreparePreservesNodeID(t *testing.T) {
+	req := &Request{
+		RequestID: "req-1", TicketID: "TICKET-001",
+		Operation: "VALIDATE", Timestamp: 1, NodeID: "node2",
+	}
+	msg := &PrePrepareMsg{View: 0, Sequence: 1, Digest: "d", Request: req}
+
+	data, err := SerializePrePrepare(msg)
+	require.NoError(t, err)
+
+	out, err := DeserializePrePrepare(data)
+	require.NoError(t, err)
+
+	assert.Equal(t, "node2", out.Request.NodeID,
+		"originating node ID must survive the PRE-PREPARE round trip")
+}
+
 // TestQuorumChecks tests quorum verification
 func TestQuorumChecks(t *testing.T) {
 	t.Run("PrepareQuorumReached", func(t *testing.T) {
@@ -555,12 +652,12 @@ func TestQuorumChecks(t *testing.T) {
 		// Add 3 PREPARE messages
 		node.mu.Lock()
 		node.prepareLog[1] = make(map[string]*PrepareMsg)
-		node.prepareLog[1]["node0"] = &PrepareMsg{NodeID: "node0"}
-		node.prepareLog[1]["node1"] = &PrepareMsg{NodeID: "node1"}
-		node.prepareLog[1]["node2"] = &PrepareMsg{NodeID: "node2"}
+		node.prepareLog[1]["node0"] = &PrepareMsg{NodeID: "node0", Digest: "test-digest"}
+		node.prepareLog[1]["node1"] = &PrepareMsg{NodeID: "node1", Digest: "test-digest"}
+		node.prepareLog[1]["node2"] = &PrepareMsg{NodeID: "node2", Digest: "test-digest"}
 		node.mu.Unlock()
 
-		hasQuorum := node.checkPrepareQuorum(1)
+		hasQuorum := node.checkPrepareQuorum(1, "test-digest")
 		assert.True(t, hasQuorum)
 	})
 
@@ -581,11 +678,11 @@ func TestQuorumChecks(t *testing.T) {
 		// Add only 2 PREPARE messages
 		node.mu.Lock()
 		node.prepareLog[1] = make(map[string]*PrepareMsg)
-		node.prepareLog[1]["node0"] = &PrepareMsg{NodeID: "node0"}
-		node.prepareLog[1]["node1"] = &PrepareMsg{NodeID: "node1"}
+		node.prepareLog[1]["node0"] = &PrepareMsg{NodeID: "node0", Digest: "test-digest"}
+		node.prepareLog[1]["node1"] = &PrepareMsg{NodeID: "node1", Digest: "test-digest"}
 		node.mu.Unlock()
 
-		hasQuorum := node.checkPrepareQuorum(1)
+		hasQuorum := node.checkPrepareQuorum(1, "test-digest")
 		assert.False(t, hasQuorum)
 	})
 
@@ -606,12 +703,12 @@ func TestQuorumChecks(t *testing.T) {
 		// Add 3 COMMIT messages
 		node.mu.Lock()
 		node.commitLog[1] = make(map[string]*CommitMsg)
-		node.commitLog[1]["node0"] = &CommitMsg{NodeID: "node0"}
-		node.commitLog[1]["node1"] = &CommitMsg{NodeID: "node1"}
-		node.commitLog[1]["node2"] = &CommitMsg{NodeID: "node2"}
+		node.commitLog[1]["node0"] = &CommitMsg{NodeID: "node0", Digest: "test-digest"}
+		node.commitLog[1]["node1"] = &CommitMsg{NodeID: "node1", Digest: "test-digest"}
+		node.commitLog[1]["node2"] = &CommitMsg{NodeID: "node2", Digest: "test-digest"}
 		node.mu.Unlock()
 
-		hasQuorum := node.checkCommitQuorum(1)
+		hasQuorum := node.checkCommitQuorum(1, "test-digest")
 		assert.True(t, hasQuorum)
 	})
 
@@ -632,10 +729,10 @@ func TestQuorumChecks(t *testing.T) {
 		// Single PREPARE message should be enough
 		node.mu.Lock()
 		node.prepareLog[1] = make(map[string]*PrepareMsg)
-		node.prepareLog[1]["node0"] = &PrepareMsg{NodeID: "node0"}
+		node.prepareLog[1]["node0"] = &PrepareMsg{NodeID: "node0", Digest: "test-digest"}
 		node.mu.Unlock()
 
-		hasQuorum := node.checkPrepareQuorum(1)
+		hasQuorum := node.checkPrepareQuorum(1, "test-digest")
 		assert.True(t, hasQuorum)
 	})
 }
@@ -887,6 +984,7 @@ func TestViewChange(t *testing.T) {
 		node, err := NewPBFTNode(ctx, cfg, broadcaster)
 		require.NoError(t, err)
 		defer node.Close()
+		node.BindNodePeer("node2", peer.ID("peer-B"))
 		node.Start()
 
 		// Simulate receiving a CLIENT_REQUEST as non-primary
@@ -901,8 +999,15 @@ func TestViewChange(t *testing.T) {
 		payload, err := SerializeRequest(req)
 		require.NoError(t, err)
 
-		err = node.HandleNetworkMessage(7, payload) // message type 7 is CLIENT_REQUEST
-		require.NoError(t, err)                     // Should NOT error (was error before fix)
+		forwarder, err := crypto.LoadOrCreateIdentity(t.TempDir())
+		require.NoError(t, err)
+		forwarder.NodeID = "node2"
+
+		signed, err := SignMessage(forwarder, pb.ValidatorMessage_CLIENT_REQUEST, payload, 1)
+		require.NoError(t, err)
+
+		err = node.HandleNetworkMessage(pb.ValidatorMessage_CLIENT_REQUEST, signed, "peer-B")
+		require.NoError(t, err)
 
 		// Should have set pending request flag
 		node.mu.RLock()
@@ -1048,6 +1153,26 @@ func TestGetters(t *testing.T) {
 		node.mu.Unlock()
 		assert.Equal(t, "node0", node.GetPrimary())
 	})
+}
+
+// TestDigestCoversRequestContent guards PBFT safety: replicas must not agree
+// on a digest while executing different requests.
+func TestDigestCoversRequestContent(t *testing.T) {
+	node := newAuthTestNode(t, "node0", 4, true)
+
+	base := &Request{
+		RequestID: "req-1", TicketID: "ticket-1", Operation: "VALIDATE",
+		Timestamp: 1, Data: []byte("seat-A"), NodeID: "node1",
+	}
+	otherData := *base
+	otherData.Data = []byte("seat-B")
+	otherOrigin := *base
+	otherOrigin.NodeID = "node2"
+
+	assert.NotEqual(t, node.computeDigest(base), node.computeDigest(&otherData),
+		"ticket data must be covered by the consensus digest")
+	assert.NotEqual(t, node.computeDigest(base), node.computeDigest(&otherOrigin),
+		"originating node ID must be covered by the consensus digest")
 }
 
 // TestComputeDigest tests digest computation
@@ -1235,4 +1360,209 @@ func TestConcurrentOperations(t *testing.T) {
 			<-done
 		}
 	})
+}
+
+// newAuthTestNode builds a PBFT node for authentication tests.
+func newAuthTestNode(t *testing.T, nodeID string, totalNodes int, isPrimary bool) *PBFTNode {
+	t.Helper()
+
+	node, err := NewPBFTNode(context.Background(), &Config{
+		NodeID:      nodeID,
+		TotalNodes:  totalNodes,
+		IsPrimary:   isPrimary,
+		ViewTimeout: 15 * time.Second,
+	}, NewMockBroadcaster(2))
+	require.NoError(t, err)
+	t.Cleanup(func() { node.Close() })
+
+	return node
+}
+
+func TestHandleNetworkMessageRejectsUnsignedVote(t *testing.T) {
+	node := newAuthTestNode(t, "node0", 4, true)
+
+	prepare := &PrepareMsg{View: 0, Sequence: 1, Digest: "abc", NodeID: "node1"}
+
+	payload, err := SerializePrepare(prepare)
+	require.NoError(t, err)
+
+	err = node.HandleNetworkMessage(pb.ValidatorMessage_PREPARE, payload, "peer-A")
+	assert.Error(t, err, "an unsigned vote must be rejected")
+}
+
+func TestHandleNetworkMessageRejectsVoteFromWrongPeer(t *testing.T) {
+	node := newBoundAuthTestNode(t, "node0", 4, true)
+
+	prepare := &PrepareMsg{View: 0, Sequence: 1, Digest: "abc", NodeID: "node1"}
+	payload, err := SerializePrepare(prepare)
+	require.NoError(t, err)
+
+	signed := signVote(t, "node1", pb.ValidatorMessage_PREPARE, payload)
+
+	// A validly-signed vote delivered from a DIFFERENT peer must be rejected.
+	err = node.HandleNetworkMessage(pb.ValidatorMessage_PREPARE, signed, "peer-node2")
+	assert.Error(t, err, "vote signed by node1 but delivered from node2's peer must be rejected")
+
+	// The same vote delivered via the bound peer is accepted for queueing.
+	err = node.HandleNetworkMessage(pb.ValidatorMessage_PREPARE, signed, "peer-node1")
+	assert.NoError(t, err)
+}
+
+func TestHandleNetworkMessageRejectsVoteFromUnknownNode(t *testing.T) {
+	node := newBoundAuthTestNode(t, "node0", 4, true)
+
+	// node9 is not part of the configured cluster. Accepting it (as
+	// trust-on-first-use did) would let a single Byzantine peer mint extra
+	// voters and reach quorum alone.
+	prepare := &PrepareMsg{View: 0, Sequence: 1, Digest: "abc", NodeID: "node9"}
+	payload, err := SerializePrepare(prepare)
+	require.NoError(t, err)
+
+	signed := signVote(t, "node9", pb.ValidatorMessage_PREPARE, payload)
+
+	err = node.HandleNetworkMessage(pb.ValidatorMessage_PREPARE, signed, "peer-node9")
+	assert.Error(t, err, "votes from node IDs outside the configured roster must be rejected")
+	assert.Contains(t, err.Error(), "unknown node")
+}
+
+func TestHandleNetworkMessageRejectsMismatchedVoteSender(t *testing.T) {
+	node := newBoundAuthTestNode(t, "node0", 4, true)
+
+	// The envelope is signed as node2 (delivered over node2's peer) but the
+	// payload claims to be node1's vote.
+	prepare := &PrepareMsg{View: 0, Sequence: 1, Digest: "abc", NodeID: "node1"}
+	payload, err := SerializePrepare(prepare)
+	require.NoError(t, err)
+
+	signed := signVote(t, "node2", pb.ValidatorMessage_PREPARE, payload)
+
+	err = node.HandleNetworkMessage(pb.ValidatorMessage_PREPARE, signed, "peer-node2")
+	assert.Error(t, err, "envelope sender and payload voter must agree")
+}
+
+func TestHandleNetworkMessageRejectsViewChangeFromWrongPeer(t *testing.T) {
+	node := newBoundAuthTestNode(t, "node0", 4, true)
+
+	vc := &ViewChangeMsg{NewView: 1, NodeID: "node1"}
+	payload, err := SerializeViewChange(vc)
+	require.NoError(t, err)
+
+	signed := signVote(t, "node1", pb.ValidatorMessage_VIEW_CHANGE, payload)
+
+	err = node.HandleNetworkMessage(pb.ValidatorMessage_VIEW_CHANGE, signed, "peer-node2")
+	assert.Error(t, err, "view-change vote from node1 must not be accepted over node2's peer")
+}
+
+func TestHandleNetworkMessageAcceptsViewChangeFromBoundPeer(t *testing.T) {
+	node := newBoundAuthTestNode(t, "node0", 4, true)
+
+	vc := &ViewChangeMsg{NewView: 1, NodeID: "node1"}
+	payload, err := SerializeViewChange(vc)
+	require.NoError(t, err)
+
+	signed := signVote(t, "node1", pb.ValidatorMessage_VIEW_CHANGE, payload)
+
+	err = node.HandleNetworkMessage(pb.ValidatorMessage_VIEW_CHANGE, signed, "peer-node1")
+	assert.NoError(t, err)
+
+	node.mu.RLock()
+	stored := node.viewChangeLog[1]["node1"]
+	node.mu.RUnlock()
+	assert.NotNil(t, stored, "the authenticated view-change vote must be counted")
+}
+
+func TestHandleNetworkMessageRejectsCheckpointFromWrongPeer(t *testing.T) {
+	node := newBoundAuthTestNode(t, "node0", 4, true)
+
+	ckpt := &Checkpoint{Sequence: 10, StateDigest: "digest", NodeID: "node1", Timestamp: 1}
+	payload, err := SerializeCheckpoint(ckpt)
+	require.NoError(t, err)
+
+	signed := signVote(t, "node1", pb.ValidatorMessage_CHECKPOINT, payload)
+
+	err = node.HandleNetworkMessage(pb.ValidatorMessage_CHECKPOINT, signed, "peer-node2")
+	assert.Error(t, err, "checkpoint vote from node1 must not be accepted over node2's peer")
+}
+
+func TestHandleNetworkMessageRejectsClientRequestNodeIDSpoof(t *testing.T) {
+	node := newBoundAuthTestNode(t, "node1", 4, false)
+
+	// node2 forwards a request but claims node3 originated it.
+	req := &Request{
+		RequestID: "req-1", TicketID: "TICKET-001",
+		Operation: "VALIDATE", Timestamp: 1, NodeID: "node3",
+	}
+	payload, err := SerializeRequest(req)
+	require.NoError(t, err)
+
+	signed := signVote(t, "node2", pb.ValidatorMessage_CLIENT_REQUEST, payload)
+
+	err = node.HandleNetworkMessage(pb.ValidatorMessage_CLIENT_REQUEST, signed, "peer-node2")
+	assert.Error(t, err, "a forwarder must not attribute a request to another node")
+}
+
+func TestOutboundVotesUseConfiguredIdentity(t *testing.T) {
+	identity, err := crypto.LoadOrCreateIdentity(t.TempDir())
+	require.NoError(t, err)
+	identity.NodeID = "node0"
+
+	broadcaster := NewMockBroadcaster(0)
+	node, err := NewPBFTNode(context.Background(), &Config{
+		NodeID:     "node0",
+		TotalNodes: 1,
+		IsPrimary:  true,
+		Identity:   identity,
+	}, broadcaster)
+	require.NoError(t, err)
+	defer node.Close()
+
+	node.Start()
+	require.NoError(t, node.ProposeRequest(&Request{
+		RequestID: "req-1", TicketID: "ticket-1",
+		Operation: "VALIDATE", Timestamp: time.Now().Unix(),
+	}))
+
+	// Wait for the asynchronous broadcasts to reach the mock.
+	require.Eventually(t, func() bool {
+		broadcaster.mu.Lock()
+		defer broadcaster.mu.Unlock()
+		return len(broadcaster.messages) > 0
+	}, time.Second, 10*time.Millisecond, "the primary must broadcast signed consensus messages")
+
+	broadcaster.mu.Lock()
+	messages := append([][]byte(nil), broadcaster.messages...)
+	broadcaster.mu.Unlock()
+	for _, data := range messages {
+		msg, err := VerifyMessage(data)
+		require.NoError(t, err, "every outbound consensus message must be signed")
+		assert.Equal(t, "node0", msg.SenderId)
+		assert.True(t, bytes.Equal(identity.PublicKey, msg.SenderPubkey),
+			"outbound messages must be signed with the configured identity")
+	}
+}
+
+// newBoundAuthTestNode builds an authentication-test node with the same
+// node-ID → transport-peer bindings a production node derives at startup.
+func newBoundAuthTestNode(t *testing.T, nodeID string, totalNodes int, isPrimary bool) *PBFTNode {
+	t.Helper()
+
+	node := newAuthTestNode(t, nodeID, totalNodes, isPrimary)
+	for i := 0; i < totalNodes; i++ {
+		id := fmt.Sprintf("node%d", i)
+		node.BindNodePeer(id, peer.ID("peer-"+id))
+	}
+	return node
+}
+
+// signVote builds a signed consensus envelope claiming the given node ID.
+func signVote(t *testing.T, nodeID string, msgType pb.ValidatorMessage_Type, payload []byte) []byte {
+	t.Helper()
+
+	id, err := crypto.LoadOrCreateIdentity(t.TempDir())
+	require.NoError(t, err)
+	id.NodeID = nodeID
+
+	data, err := SignMessage(id, msgType, payload, 1)
+	require.NoError(t, err)
+	return data
 }

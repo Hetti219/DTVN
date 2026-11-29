@@ -78,6 +78,31 @@ func TestGenerateDeterministicKey(t *testing.T) {
 	})
 }
 
+// TestDeterministicPeerID verifies the node-ID → transport-peer mapping that
+// consensus uses to bind votes to authenticated peers.
+func TestDeterministicPeerID(t *testing.T) {
+	t.Run("MatchesHostPeerID", func(t *testing.T) {
+		key, err := GenerateDeterministicKey("node1")
+		require.NoError(t, err)
+		expected, err := peer.IDFromPrivateKey(key)
+		require.NoError(t, err)
+
+		got, err := DeterministicPeerID("node1")
+		require.NoError(t, err)
+
+		assert.Equal(t, expected, got)
+	})
+
+	t.Run("DifferentNodesHaveDifferentPeers", func(t *testing.T) {
+		a, err := DeterministicPeerID("node0")
+		require.NoError(t, err)
+		b, err := DeterministicPeerID("node1")
+		require.NoError(t, err)
+
+		assert.NotEqual(t, a, b)
+	})
+}
+
 // TestDeterministicReader tests the deterministic reader implementation
 func TestDeterministicReader(t *testing.T) {
 	t.Run("ConsistentReads", func(t *testing.T) {

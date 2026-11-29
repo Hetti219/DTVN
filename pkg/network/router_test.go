@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 
+	internalcrypto "github.com/Hetti219/DTVN/internal/crypto"
+	"github.com/Hetti219/DTVN/pkg/consensus"
 	pb "github.com/Hetti219/DTVN/proto"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -12,6 +14,19 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
+
+// signTestMessage builds a signed ValidatorMessage envelope for router tests.
+func signTestMessage(t *testing.T, msgType pb.ValidatorMessage_Type, payload []byte) []byte {
+	t.Helper()
+
+	id, err := internalcrypto.LoadOrCreateIdentity(t.TempDir())
+	require.NoError(t, err)
+	id.NodeID = "test-node"
+
+	data, err := consensus.SignMessage(id, msgType, payload, 1)
+	require.NoError(t, err)
+	return data
+}
 
 // TestNewMessageRouter tests router creation
 func TestNewMessageRouter(t *testing.T) {
@@ -30,7 +45,7 @@ func TestRegisterHandlers(t *testing.T) {
 		router := NewMessageRouter()
 
 		called := false
-		handler := func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		handler := func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			called = true
 			return nil
 		}
@@ -39,7 +54,7 @@ func TestRegisterHandlers(t *testing.T) {
 		assert.NotNil(t, router.pbftHandler)
 
 		// Test handler
-		require.NoError(t, router.pbftHandler(pb.ValidatorMessage_PREPARE, []byte("test")))
+		require.NoError(t, router.pbftHandler(pb.ValidatorMessage_PREPARE, []byte("test"), peer.ID("peer-A")))
 		assert.True(t, called)
 	})
 
@@ -64,8 +79,10 @@ func TestRegisterHandlers(t *testing.T) {
 		router := NewMessageRouter()
 
 		called := false
-		handler := func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		var receivedSender peer.ID
+		handler := func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			called = true
+			receivedSender = sender
 			return nil
 		}
 
@@ -73,17 +90,18 @@ func TestRegisterHandlers(t *testing.T) {
 		assert.NotNil(t, router.stateSyncHandler)
 
 		// Test handler
-		require.NoError(t, router.stateSyncHandler(pb.ValidatorMessage_STATE_SYNC_REQUEST, []byte("test")))
+		require.NoError(t, router.stateSyncHandler(pb.ValidatorMessage_STATE_SYNC_REQUEST, []byte("test"), peer.ID("peer-A")))
 		assert.True(t, called)
+		assert.Equal(t, peer.ID("peer-A"), receivedSender)
 	})
 
 	t.Run("ReplaceHandlers", func(t *testing.T) {
 		router := NewMessageRouter()
 
-		handler1 := func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		handler1 := func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			return nil
 		}
-		handler2 := func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		handler2 := func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			return errors.New("handler2")
 		}
 
@@ -91,7 +109,7 @@ func TestRegisterHandlers(t *testing.T) {
 		router.RegisterPBFTHandler(handler2) // Replace
 
 		// Test that handler2 is active
-		err := router.pbftHandler(pb.ValidatorMessage_PREPARE, []byte("test"))
+		err := router.pbftHandler(pb.ValidatorMessage_PREPARE, []byte("test"), peer.ID("peer-A"))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "handler2")
 	})
@@ -111,7 +129,7 @@ func TestRouteMessage(t *testing.T) {
 		receivedType := pb.ValidatorMessage_Type(-1)
 		var receivedPayload []byte
 
-		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
 			receivedPayload = payload
 			return nil
@@ -125,17 +143,12 @@ func TestRouteMessage(t *testing.T) {
 		payload, err := proto.Marshal(request)
 		require.NoError(t, err)
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_PRE_PREPARE,
-			Payload: payload,
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_PRE_PREPARE, payload)
 
 		err = router.RouteMessage(data, senderID)
 		require.NoError(t, err)
 		assert.Equal(t, pb.ValidatorMessage_PRE_PREPARE, receivedType)
-		assert.Equal(t, payload, receivedPayload)
+		assert.Equal(t, data, receivedPayload)
 	})
 
 	t.Run("RoutePrepareMessage", func(t *testing.T) {
@@ -143,21 +156,20 @@ func TestRouteMessage(t *testing.T) {
 
 		receivedType := pb.ValidatorMessage_Type(-1)
 
-		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		var receivedSender peer.ID
+
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
+			receivedSender = sender
 			return nil
 		})
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_PREPARE,
-			Payload: []byte("prepare-payload"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_PREPARE, []byte("prepare-payload"))
 
 		err = router.RouteMessage(data, senderID)
 		require.NoError(t, err)
 		assert.Equal(t, pb.ValidatorMessage_PREPARE, receivedType)
+		assert.Equal(t, senderID, receivedSender)
 	})
 
 	t.Run("RouteCommitMessage", func(t *testing.T) {
@@ -165,17 +177,12 @@ func TestRouteMessage(t *testing.T) {
 
 		receivedType := pb.ValidatorMessage_Type(-1)
 
-		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
 			return nil
 		})
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_COMMIT,
-			Payload: []byte("commit-payload"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_COMMIT, []byte("commit-payload"))
 
 		err = router.RouteMessage(data, senderID)
 		require.NoError(t, err)
@@ -198,12 +205,7 @@ func TestRouteMessage(t *testing.T) {
 		payload, err := proto.Marshal(stateUpdate)
 		require.NoError(t, err)
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_STATE_UPDATE,
-			Payload: payload,
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_STATE_UPDATE, payload)
 
 		err = router.RouteMessage(data, senderID)
 		require.NoError(t, err)
@@ -216,17 +218,12 @@ func TestRouteMessage(t *testing.T) {
 
 		receivedType := pb.ValidatorMessage_Type(-1)
 
-		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
 			return nil
 		})
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_CLIENT_REQUEST,
-			Payload: []byte("client-request"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_CLIENT_REQUEST, []byte("client-request"))
 
 		err = router.RouteMessage(data, senderID)
 		require.NoError(t, err)
@@ -237,22 +234,20 @@ func TestRouteMessage(t *testing.T) {
 		router := NewMessageRouter()
 
 		receivedType := pb.ValidatorMessage_Type(-1)
+		var receivedSender peer.ID
 
-		router.RegisterStateSyncHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterStateSyncHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
+			receivedSender = sender
 			return nil
 		})
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_STATE_SYNC_REQUEST,
-			Payload: []byte("sync-request"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_STATE_SYNC_REQUEST, []byte("sync-request"))
 
 		err = router.RouteMessage(data, senderID)
 		require.NoError(t, err)
 		assert.Equal(t, pb.ValidatorMessage_STATE_SYNC_REQUEST, receivedType)
+		assert.Equal(t, senderID, receivedSender)
 	})
 
 	t.Run("RouteStateSyncResponse", func(t *testing.T) {
@@ -260,17 +255,12 @@ func TestRouteMessage(t *testing.T) {
 
 		receivedType := pb.ValidatorMessage_Type(-1)
 
-		router.RegisterStateSyncHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterStateSyncHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
 			return nil
 		})
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_STATE_SYNC_RESPONSE,
-			Payload: []byte("sync-response"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_STATE_SYNC_RESPONSE, []byte("sync-response"))
 
 		err = router.RouteMessage(data, senderID)
 		require.NoError(t, err)
@@ -296,12 +286,7 @@ func TestRouteMessageErrors(t *testing.T) {
 	t.Run("PBFTHandlerNotRegistered", func(t *testing.T) {
 		router := NewMessageRouter()
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_PREPARE,
-			Payload: []byte("test"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_PREPARE, []byte("test"))
 
 		err = router.RouteMessage(data, senderID)
 		assert.Error(t, err)
@@ -317,12 +302,7 @@ func TestRouteMessageErrors(t *testing.T) {
 		payload, err := proto.Marshal(stateUpdate)
 		require.NoError(t, err)
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_STATE_UPDATE,
-			Payload: payload,
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_STATE_UPDATE, payload)
 
 		err = router.RouteMessage(data, senderID)
 		assert.Error(t, err)
@@ -332,12 +312,7 @@ func TestRouteMessageErrors(t *testing.T) {
 	t.Run("StateSyncHandlerNotRegistered", func(t *testing.T) {
 		router := NewMessageRouter()
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_STATE_SYNC_REQUEST,
-			Payload: []byte("test"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_STATE_SYNC_REQUEST, []byte("test"))
 
 		err = router.RouteMessage(data, senderID)
 		assert.Error(t, err)
@@ -347,16 +322,11 @@ func TestRouteMessageErrors(t *testing.T) {
 	t.Run("HandlerReturnsError", func(t *testing.T) {
 		router := NewMessageRouter()
 
-		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			return errors.New("handler error")
 		})
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_PREPARE,
-			Payload: []byte("test"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_PREPARE, []byte("test"))
 
 		err = router.RouteMessage(data, senderID)
 		assert.Error(t, err)
@@ -370,12 +340,7 @@ func TestRouteMessageErrors(t *testing.T) {
 			return nil
 		})
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_STATE_UPDATE,
-			Payload: []byte("invalid-state-update"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_STATE_UPDATE, []byte("invalid-state-update"))
 
 		err = router.RouteMessage(data, senderID)
 		assert.Error(t, err)
@@ -396,17 +361,12 @@ func TestViewChangeCheckpointHeartbeatRouting(t *testing.T) {
 
 		receivedType := pb.ValidatorMessage_Type(-1)
 
-		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
 			return nil
 		})
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_VIEW_CHANGE,
-			Payload: []byte("view-change"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_VIEW_CHANGE, []byte("view-change"))
 
 		err = router.RouteMessage(data, senderID)
 		require.NoError(t, err)
@@ -418,17 +378,12 @@ func TestViewChangeCheckpointHeartbeatRouting(t *testing.T) {
 
 		receivedType := pb.ValidatorMessage_Type(-1)
 
-		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
 			return nil
 		})
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_CHECKPOINT,
-			Payload: []byte("checkpoint"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_CHECKPOINT, []byte("checkpoint"))
 
 		err = router.RouteMessage(data, senderID)
 		require.NoError(t, err)
@@ -440,7 +395,7 @@ func TestViewChangeCheckpointHeartbeatRouting(t *testing.T) {
 
 		receivedType := pb.ValidatorMessage_Type(-1)
 
-		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			receivedType = msgType
 			return nil
 		})
@@ -460,12 +415,7 @@ func TestViewChangeCheckpointHeartbeatRouting(t *testing.T) {
 	t.Run("NoPBFTHandlerRegistered", func(t *testing.T) {
 		router := NewMessageRouter()
 
-		msg := &pb.ValidatorMessage{
-			Type:    pb.ValidatorMessage_VIEW_CHANGE,
-			Payload: []byte("view-change"),
-		}
-		data, err := proto.Marshal(msg)
-		require.NoError(t, err)
+		data := signTestMessage(t, pb.ValidatorMessage_VIEW_CHANGE, []byte("view-change"))
 
 		err = router.RouteMessage(data, senderID)
 		assert.Error(t, err)
@@ -486,7 +436,7 @@ func TestMultipleMessageRouting(t *testing.T) {
 		pbftCount := 0
 		stateCount := 0
 
-		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			pbftCount++
 			return nil
 		})
@@ -498,12 +448,7 @@ func TestMultipleMessageRouting(t *testing.T) {
 
 		// Send PBFT messages
 		for i := 0; i < 5; i++ {
-			msg := &pb.ValidatorMessage{
-				Type:    pb.ValidatorMessage_PREPARE,
-				Payload: []byte("test"),
-			}
-			data, err := proto.Marshal(msg)
-			require.NoError(t, err)
+			data := signTestMessage(t, pb.ValidatorMessage_PREPARE, []byte("test"))
 			require.NoError(t, router.RouteMessage(data, senderID))
 		}
 
@@ -513,12 +458,7 @@ func TestMultipleMessageRouting(t *testing.T) {
 			payload, err := proto.Marshal(stateUpdate)
 			require.NoError(t, err)
 
-			msg := &pb.ValidatorMessage{
-				Type:    pb.ValidatorMessage_STATE_UPDATE,
-				Payload: payload,
-			}
-			data, err := proto.Marshal(msg)
-			require.NoError(t, err)
+			data := signTestMessage(t, pb.ValidatorMessage_STATE_UPDATE, payload)
 			require.NoError(t, router.RouteMessage(data, senderID))
 		}
 
@@ -540,7 +480,7 @@ func TestConcurrentRouting(t *testing.T) {
 		count := 0
 		var mu sync.Mutex
 
-		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+		router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 			mu.Lock()
 			count++
 			mu.Unlock()
@@ -549,14 +489,9 @@ func TestConcurrentRouting(t *testing.T) {
 
 		done := make(chan bool)
 		for i := 0; i < 10; i++ {
+			signed := signTestMessage(t, pb.ValidatorMessage_PREPARE, []byte("test"))
 			go func() {
-				msg := &pb.ValidatorMessage{
-					Type:    pb.ValidatorMessage_PREPARE,
-					Payload: []byte("test"),
-				}
-				data, err := proto.Marshal(msg)
-				assert.NoError(t, err)
-				assert.NoError(t, router.RouteMessage(data, senderID))
+				assert.NoError(t, router.RouteMessage(signed, senderID))
 				done <- true
 			}()
 		}
@@ -570,5 +505,45 @@ func TestConcurrentRouting(t *testing.T) {
 		mu.Unlock()
 
 		assert.Equal(t, 10, finalCount)
+	})
+}
+
+// TestRouteMessageRejectsBadSignature verifies that votes without a valid
+// signature never reach a handler.
+func TestRouteMessageRejectsBadSignature(t *testing.T) {
+	_, pub, err := crypto.GenerateKeyPair(crypto.Ed25519, 2048)
+	require.NoError(t, err)
+	senderID, err := peer.IDFromPublicKey(pub)
+	require.NoError(t, err)
+
+	router := NewMessageRouter()
+	router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
+		return nil
+	})
+
+	t.Run("UnsignedVoteRejected", func(t *testing.T) {
+		prepare, err := consensus.SerializePrepare(&consensus.PrepareMsg{
+			View: 0, Sequence: 1, Digest: "abc", NodeID: "node1",
+		})
+		require.NoError(t, err)
+
+		err = router.RouteMessage(prepare, senderID)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid signed message")
+	})
+
+	t.Run("TamperedVoteRejected", func(t *testing.T) {
+		signed := signTestMessage(t, pb.ValidatorMessage_PREPARE, []byte("original"))
+
+		msg, err := consensus.DeserializeValidatorMessage(signed)
+		require.NoError(t, err)
+
+		msg.Payload = []byte("tampered")
+		tampered, err := consensus.SerializeValidatorMessage(msg)
+		require.NoError(t, err)
+
+		err = router.RouteMessage(tampered, senderID)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid signed message")
 	})
 }

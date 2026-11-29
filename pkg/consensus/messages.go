@@ -1,28 +1,15 @@
 package consensus
 
 import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 
+	"github.com/Hetti219/DTVN/internal/crypto"
 	pb "github.com/Hetti219/DTVN/proto"
 	"google.golang.org/protobuf/proto"
 )
-
-// SerializePBFTMessage wraps a PBFT message in a ValidatorMessage and serializes it
-func SerializePBFTMessage(msgType pb.ValidatorMessage_Type, payload []byte, senderID string) ([]byte, error) {
-	msg := &pb.ValidatorMessage{
-		Type:      msgType,
-		Payload:   payload,
-		SenderId:  senderID,
-		Timestamp: 0, // Will be set by caller if needed
-	}
-
-	data, err := proto.Marshal(msg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal ValidatorMessage: %w", err)
-	}
-
-	return data, nil
-}
 
 // DeserializeValidatorMessage deserializes a ValidatorMessage from bytes
 func DeserializeValidatorMessage(data []byte) (*pb.ValidatorMessage, error) {
@@ -31,6 +18,81 @@ func DeserializeValidatorMessage(data []byte) (*pb.ValidatorMessage, error) {
 		return nil, fmt.Errorf("failed to unmarshal ValidatorMessage: %w", err)
 	}
 	return msg, nil
+}
+
+// CanonicalSigningBytes returns the exact bytes covered by a message signature.
+//
+// The canonical form must be unambiguous: type, payload, timestamp and sender
+// are all covered, so none of them can be altered in transit.
+func CanonicalSigningBytes(msgType pb.ValidatorMessage_Type, payload []byte, timestamp int64, senderID string) []byte {
+	h := sha256.New()
+
+	var typeBuf [4]byte
+	binary.BigEndian.PutUint32(typeBuf[:], uint32(msgType))
+	h.Write(typeBuf[:])
+
+	h.Write(payload)
+
+	var tsBuf [8]byte
+	binary.BigEndian.PutUint64(tsBuf[:], uint64(timestamp))
+	h.Write(tsBuf[:])
+
+	h.Write([]byte(senderID))
+
+	return h.Sum(nil)
+}
+
+// SignMessage builds a signed ValidatorMessage envelope.
+func SignMessage(id *crypto.Identity, msgType pb.ValidatorMessage_Type, payload []byte, timestamp int64) ([]byte, error) {
+	if id == nil {
+		return nil, fmt.Errorf("cannot sign message: nil identity")
+	}
+
+	msg := &pb.ValidatorMessage{
+		Type:         msgType,
+		Payload:      payload,
+		Timestamp:    timestamp,
+		SenderId:     id.NodeID,
+		SenderPubkey: id.PublicKey,
+	}
+
+	sig := id.Sign(CanonicalSigningBytes(msgType, payload, timestamp, id.NodeID))
+	msg.Signature = sig
+
+	return proto.Marshal(msg)
+}
+
+// VerifyMessage deserializes and verifies a signed ValidatorMessage.
+func VerifyMessage(data []byte) (*pb.ValidatorMessage, error) {
+	msg, err := DeserializeValidatorMessage(data)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(msg.SenderPubkey) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("invalid sender public key length %d", len(msg.SenderPubkey))
+	}
+	if len(msg.Signature) != ed25519.SignatureSize {
+		return nil, fmt.Errorf("invalid signature length %d", len(msg.Signature))
+	}
+
+	pub := ed25519.PublicKey(msg.SenderPubkey)
+	canonical := CanonicalSigningBytes(msg.Type, msg.Payload, msg.Timestamp, msg.SenderId)
+
+	if !ed25519.Verify(pub, canonical, msg.Signature) {
+		return nil, fmt.Errorf("signature verification failed for sender %s", msg.SenderId)
+	}
+
+	return msg, nil
+}
+
+// SerializeValidatorMessage marshals an already-built ValidatorMessage.
+func SerializeValidatorMessage(msg *pb.ValidatorMessage) ([]byte, error) {
+	data, err := proto.Marshal(msg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal ValidatorMessage: %w", err)
+	}
+	return data, nil
 }
 
 // operationToProto converts a string operation name to the protobuf TicketOperation enum.
@@ -57,6 +119,7 @@ func SerializePrePrepare(msg *PrePrepareMsg) ([]byte, error) {
 		Operation:  operationToProto(msg.Request.Operation),
 		TicketData: msg.Request.Data,
 		Timestamp:  msg.Request.Timestamp,
+		NodeId:     msg.Request.NodeID,
 	}
 
 	prePrepare := &pb.PrePrepare{
@@ -97,7 +160,12 @@ func DeserializePrePrepare(data []byte) (*PrePrepareMsg, error) {
 		Operation: prePrepare.Request.Operation.String(),
 		Data:      prePrepare.Request.TicketData,
 		Timestamp: prePrepare.Request.Timestamp,
-		NodeID:    string(prePrepare.Request.ClientSignature),
+		NodeID:    prePrepare.Request.NodeId,
+	}
+	// Fall back to the legacy client_signature smuggling for messages written
+	// before the node_id field existed.
+	if req.NodeID == "" {
+		req.NodeID = string(prePrepare.Request.ClientSignature)
 	}
 
 	return &PrePrepareMsg{
@@ -184,10 +252,7 @@ func SerializeRequest(req *Request) ([]byte, error) {
 		Operation:  operationToProto(req.Operation),
 		TicketData: req.Data,
 		Timestamp:  req.Timestamp,
-		// NodeID is stored in ClientSignature ([]byte) because the proto Request
-		// message has no dedicated node_id field. This is intentional — changing
-		// the proto schema would break the wire protocol for existing deployments.
-		ClientSignature: []byte(req.NodeID),
+		NodeId:     req.NodeID,
 	}
 
 	data, err := proto.Marshal(reqProto)
@@ -205,14 +270,20 @@ func DeserializeRequest(data []byte) (*Request, error) {
 		return nil, fmt.Errorf("failed to unmarshal Request: %w", err)
 	}
 
-	return &Request{
+	out := &Request{
 		RequestID: reqProto.RequestId,
 		TicketID:  reqProto.TicketId,
 		Operation: reqProto.Operation.String(),
 		Data:      reqProto.TicketData,
 		Timestamp: reqProto.Timestamp,
-		NodeID:    string(reqProto.ClientSignature),
-	}, nil
+		NodeID:    reqProto.NodeId,
+	}
+	// Fall back to the legacy client_signature smuggling for messages written
+	// before the node_id field existed.
+	if out.NodeID == "" {
+		out.NodeID = string(reqProto.ClientSignature)
+	}
+	return out, nil
 }
 
 // SerializeViewChange serializes a ViewChangeMsg to protobuf format
