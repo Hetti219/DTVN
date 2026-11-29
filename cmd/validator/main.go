@@ -258,12 +258,14 @@ func NewValidatorNode(cfg *Config) (*ValidatorNode, error) {
 	stateMachine := state.NewStateMachine(cfg.NodeID)
 	stateNotifier := state.NewStateNotifier()
 
-	// Initialize PBFT consensus
+	// Initialize PBFT consensus. The persisted identity signs every outbound
+	// consensus message; it is never derived from the shared cluster seed.
 	pbftNode, err := consensus.NewPBFTNode(ctx, &consensus.Config{
 		NodeID:      cfg.NodeID,
 		TotalNodes:  cfg.TotalNodes,
 		IsPrimary:   cfg.IsPrimary,
 		ViewTimeout: 15 * time.Second,
+		Identity:    identity,
 	}, p2pHost)
 	if err != nil {
 		if cerr := discovery.Close(); cerr != nil {
@@ -273,6 +275,24 @@ func NewValidatorNode(cfg *Config) (*ValidatorNode, error) {
 		_ = store.Close()
 		cancel()
 		return nil, fmt.Errorf("failed to initialize PBFT: %w", err)
+	}
+
+	// Bind each cluster node ID to the deterministic transport peer it uses.
+	// PBFT only counts votes delivered over the peer bound to the claimed node
+	// ID, so a Byzantine node cannot vote on another node's behalf.
+	for i := 0; i < cfg.TotalNodes; i++ {
+		nodeID := fmt.Sprintf("node%d", i)
+		peerID, err := network.DeterministicPeerID(nodeID)
+		if err != nil {
+			if cerr := discovery.Close(); cerr != nil {
+				fmt.Printf("Validator: failed to close discovery: %v\n", cerr)
+			}
+			_ = p2pHost.Close()
+			_ = store.Close()
+			cancel()
+			return nil, fmt.Errorf("failed to derive transport peer for %s: %w", nodeID, err)
+		}
+		pbftNode.BindNodePeer(nodeID, peerID)
 	}
 
 	// Register state notifier so waiters get event-driven notifications
@@ -513,13 +533,15 @@ func (n *ValidatorNode) setupHandlers() {
 		fmt.Printf("Discovered new peer: %s\n", peerInfo.ID)
 	})
 
-	// Register handler for state synchronization messages
-	router.RegisterStateSyncHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
+	// Register handler for state synchronization messages. The token is bound
+	// to the authenticated transport peer, so a peer cannot answer as another
+	// node and inject state under its identity.
+	router.RegisterStateSyncHandler(func(msgType pb.ValidatorMessage_Type, payload []byte, sender peer.ID) error {
 		switch msgType {
 		case pb.ValidatorMessage_STATE_SYNC_REQUEST:
-			return n.handleStateSyncRequest(payload)
+			return n.handleStateSyncRequest(payload, sender)
 		case pb.ValidatorMessage_STATE_SYNC_RESPONSE:
-			return n.handleStateSyncResponse(payload)
+			return n.handleStateSyncResponse(payload, sender)
 		default:
 			return fmt.Errorf("unknown state sync message type: %v", msgType)
 		}
@@ -755,11 +777,15 @@ func (n *ValidatorNode) requestStateSync(peerID peer.ID) {
 	}
 }
 
-// handleStateSyncRequest handles incoming state sync requests from peers
-func (n *ValidatorNode) handleStateSyncRequest(payload []byte) error {
+// handleStateSyncRequest handles incoming state sync requests from peers.
+// The request must name the transport peer that delivered it as the requester.
+func (n *ValidatorNode) handleStateSyncRequest(payload []byte, sender peer.ID) error {
 	var request pb.StateSyncRequest
 	if err := proto.Unmarshal(payload, &request); err != nil {
 		return fmt.Errorf("failed to unmarshal state sync request: %w", err)
+	}
+	if request.RequesterId != sender.String() {
+		return fmt.Errorf("state sync request claims requester %s but arrived from peer %s", request.RequesterId, sender)
 	}
 
 	fmt.Printf("StateSync: Received state sync request from %s (their seq: %d)\n",
@@ -834,11 +860,21 @@ func (n *ValidatorNode) handleStateSyncRequest(payload []byte) error {
 	return nil
 }
 
-// handleStateSyncResponse handles incoming state sync responses from peers
-func (n *ValidatorNode) handleStateSyncResponse(payload []byte) error {
+// handleStateSyncResponse handles incoming state sync responses from peers.
+// The responder ID must belong to the transport peer that delivered the
+// response, otherwise the response could inject state as another node.
+func (n *ValidatorNode) handleStateSyncResponse(payload []byte, sender peer.ID) error {
 	var response pb.StateSyncResponse
 	if err := proto.Unmarshal(payload, &response); err != nil {
 		return fmt.Errorf("failed to unmarshal state sync response: %w", err)
+	}
+
+	expectedPeer, err := network.DeterministicPeerID(response.ResponderId)
+	if err != nil {
+		return fmt.Errorf("state sync response has invalid responder ID %q: %w", response.ResponderId, err)
+	}
+	if expectedPeer != sender {
+		return fmt.Errorf("state sync response claims responder %s but arrived from peer %s", response.ResponderId, sender)
 	}
 
 	fmt.Printf("StateSync: Received state sync response from %s (seq: %d, view: %d, tickets: %d)\n",
@@ -1218,7 +1254,7 @@ func (n *ValidatorNode) GetNodeCryptoInfo() map[string]interface{} {
 		"key_algorithm":      keyAlgorithm,
 		"transport_security": []string{"noise", "tls-1.3"},
 		"listen_addresses":   addrStrs,
-		"consensus_pubkey":   n.identity.PublicKeyHex(),
+		"consensus_pubkey":   n.pbftNode.ConsensusPublicKeyHex(),
 	}
 }
 

@@ -3,10 +3,9 @@ package consensus
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -58,6 +57,7 @@ type PBFTNode struct {
 	lastStableCheckpoint int64
 	viewChangeLog        map[int64]map[string]*ViewChangeMsg
 	peerByNodeID         map[string]peer.ID
+	knownNodeIDs         map[string]struct{}
 
 	// Tracks whether this non-primary node has a pending client request
 	// that the primary hasn't started consensus for. Enables view change
@@ -256,10 +256,34 @@ func NewPBFTNode(ctx context.Context, cfg *Config, broadcaster MessageBroadcaste
 		viewChangeLog:    make(map[int64]map[string]*ViewChangeMsg),
 		requestCallbacks: make(map[string]ConsensusCallback),
 		peerByNodeID:     make(map[string]peer.ID),
+		knownNodeIDs:     make(map[string]struct{}, cfg.TotalNodes),
 		identity:         identity,
 	}
 
+	// The cluster roster is fixed: primary selection already assumes node IDs
+	// node0..node(N-1). Votes from any other node ID must never count.
+	for i := 0; i < cfg.TotalNodes; i++ {
+		node.knownNodeIDs[fmt.Sprintf("node%d", i)] = struct{}{}
+	}
+
 	return node, nil
+}
+
+// BindNodePeer records the authenticated transport peer that speaks for
+// nodeID. Production validators pre-bind every cluster node from its
+// deterministic peer ID at startup; network messages claiming a node ID from
+// any other peer are rejected.
+func (n *PBFTNode) BindNodePeer(nodeID string, p peer.ID) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.peerByNodeID[nodeID] = p
+}
+
+// ConsensusPublicKeyHex returns the hex-encoded public key used to sign
+// consensus messages. It makes the actual signing identity observable to the
+// API and to startup tests.
+func (n *PBFTNode) ConsensusPublicKeyHex() string {
+	return n.identity.PublicKeyHex()
 }
 
 // Start begins the PBFT consensus process
@@ -454,10 +478,10 @@ func (n *PBFTNode) handlePrePrepare(msg *PrePrepareMsg) error {
 // recordVote authenticates a vote against the transport peer that delivered
 // it. It returns an error when the vote must not be counted.
 //
-// The caller must hold n.mu: the binding map is read and updated here, and
-// all callers already hold the write lock. Unknown node IDs are bound to the
-// delivering peer on first sight (trust-on-first-use — there is no PKI yet,
-// so no roster exists to pre-populate the map); later mismatches are rejected.
+// The caller must hold n.mu. Only node IDs in the configured roster may vote,
+// and each of them must arrive over its pre-bound transport peer — no
+// trust-on-first-use, which would let a Byzantine peer claim an unused node ID
+// and mint extra voters.
 func (n *PBFTNode) recordVote(nodeID string, sender peer.ID) error {
 	if nodeID == "" {
 		return fmt.Errorf("vote has no node ID")
@@ -465,17 +489,34 @@ func (n *PBFTNode) recordVote(nodeID string, sender peer.ID) error {
 	if nodeID == n.nodeID {
 		return nil // locally generated votes never cross the transport
 	}
+	if _, ok := n.knownNodeIDs[nodeID]; !ok {
+		return fmt.Errorf("vote from unknown node %q", nodeID)
+	}
 	if sender == "" {
 		return fmt.Errorf("vote from %s has no transport peer", nodeID)
 	}
-	if expected, ok := n.peerByNodeID[nodeID]; ok {
-		if expected != sender {
-			return fmt.Errorf("vote from %s arrived via unexpected peer %s (expected %s)", nodeID, sender, expected)
-		}
-		return nil
+	expected, ok := n.peerByNodeID[nodeID]
+	if !ok {
+		return fmt.Errorf("no transport peer bound for %s", nodeID)
 	}
-	n.peerByNodeID[nodeID] = sender
+	if expected != sender {
+		return fmt.Errorf("vote from %s arrived via unexpected peer %s (expected %s)", nodeID, sender, expected)
+	}
 	return nil
+}
+
+// checkVoteSender is the ingress wrapper around recordVote for messages that
+// arrive over the network. It takes the lock that consensus-loop callers
+// already hold, and rejects anything claiming to be from this node — a remote
+// message can never be a locally generated vote.
+func (n *PBFTNode) checkVoteSender(nodeID string, sender peer.ID) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if nodeID == n.nodeID {
+		return fmt.Errorf("network message claims local node ID %s", nodeID)
+	}
+	return n.recordVote(nodeID, sender)
 }
 
 // HandlePrepare handles incoming PREPARE messages
@@ -1188,18 +1229,30 @@ func (n *PBFTNode) HandleNetworkMessage(msgType pb.ValidatorMessage_Type, data [
 		if err != nil {
 			return fmt.Errorf("failed to deserialize view change: %w", err)
 		}
+		if viewChangeMsg.NodeID != verified.SenderId {
+			return fmt.Errorf("VIEW_CHANGE claims %s but was signed by %s", viewChangeMsg.NodeID, verified.SenderId)
+		}
+		if err := n.checkVoteSender(verified.SenderId, sender); err != nil {
+			return fmt.Errorf("rejecting VIEW_CHANGE from peer %s: %w", sender, err)
+		}
 		return n.HandleViewChange(viewChangeMsg)
 	case pb.ValidatorMessage_CHECKPOINT:
 		ckpt, err := DeserializeCheckpoint(payload)
 		if err != nil {
 			return fmt.Errorf("failed to deserialize checkpoint: %w", err)
 		}
+		if ckpt.NodeID != verified.SenderId {
+			return fmt.Errorf("CHECKPOINT claims %s but was signed by %s", ckpt.NodeID, verified.SenderId)
+		}
+		if err := n.checkVoteSender(verified.SenderId, sender); err != nil {
+			return fmt.Errorf("rejecting CHECKPOINT from peer %s: %w", sender, err)
+		}
 		return n.HandleCheckpoint(ckpt)
 	case pb.ValidatorMessage_HEARTBEAT:
 		fmt.Printf("PBFT: Node %s received HEARTBEAT (payload size: %d bytes)\n", n.nodeID, len(payload))
 		return nil
 	case pb.ValidatorMessage_CLIENT_REQUEST:
-		return n.handleClientRequest(payload)
+		return n.handleClientRequest(payload, verified.SenderId, sender)
 	}
 
 	// Deserialize the message types that are queued for the consensus loop.
@@ -1220,14 +1273,23 @@ func (n *PBFTNode) HandleNetworkMessage(msgType pb.ValidatorMessage_Type, data [
 	case *PrePrepareMsg:
 		m.SenderPeer = sender
 		m.SenderID = verified.SenderId
+		if err := n.checkVoteSender(m.SenderID, sender); err != nil {
+			return err
+		}
 	case *PrepareMsg:
 		m.SenderPeer = sender
-		if err := n.recordVote(m.NodeID, sender); err != nil {
+		if m.NodeID != verified.SenderId {
+			return fmt.Errorf("PREPARE claims voter %s but was signed by %s", m.NodeID, verified.SenderId)
+		}
+		if err := n.checkVoteSender(m.NodeID, sender); err != nil {
 			return err
 		}
 	case *CommitMsg:
 		m.SenderPeer = sender
-		if err := n.recordVote(m.NodeID, sender); err != nil {
+		if m.NodeID != verified.SenderId {
+			return fmt.Errorf("COMMIT claims voter %s but was signed by %s", m.NodeID, verified.SenderId)
+		}
+		if err := n.checkVoteSender(m.NodeID, sender); err != nil {
 			return err
 		}
 	}
@@ -1279,10 +1341,22 @@ func (n *PBFTNode) deserializeQueuedMessage(msgType int32, payload []byte) (Cons
 }
 
 // handleClientRequest handles a client request forwarded by a non-primary node.
-func (n *PBFTNode) handleClientRequest(payload []byte) error {
+// The request's originating node ID must match the authenticated envelope
+// sender, so a forwarder cannot attribute an operation to another node.
+func (n *PBFTNode) handleClientRequest(payload []byte, senderNodeID string, senderPeer peer.ID) error {
 	req, err := DeserializeRequest(payload)
 	if err != nil {
 		return fmt.Errorf("failed to deserialize client request: %w", err)
+	}
+
+	if req.NodeID == "" {
+		req.NodeID = senderNodeID
+	}
+	if req.NodeID != senderNodeID {
+		return fmt.Errorf("client request claims originator %s but was signed by %s", req.NodeID, senderNodeID)
+	}
+	if err := n.checkVoteSender(senderNodeID, senderPeer); err != nil {
+		return fmt.Errorf("rejecting CLIENT_REQUEST from peer %s: %w", senderPeer, err)
 	}
 
 	if !n.IsPrimary() {
@@ -1308,17 +1382,27 @@ func (n *PBFTNode) Close() error {
 
 // Helper functions
 
-// computeDigest computes the digest of a request.
-// Uses strings.Builder to avoid the intermediate allocation of fmt.Sprintf.
+// computeDigest computes the digest of a request. Every field is covered —
+// including the ticket data and originating node ID — so replicas cannot agree
+// on a digest while executing different requests. Fields are length-prefixed
+// to keep the encoding unambiguous.
 func (n *PBFTNode) computeDigest(req *Request) string {
-	var b strings.Builder
-	b.WriteString(req.RequestID)
-	b.WriteByte(':')
-	b.WriteString(req.TicketID)
-	b.WriteByte(':')
-	b.WriteString(req.Operation)
-	b.WriteByte(':')
-	b.WriteString(strconv.FormatInt(req.Timestamp, 10))
-	hash := sha256.Sum256([]byte(b.String()))
-	return hex.EncodeToString(hash[:])
+	h := sha256.New()
+
+	var lenBuf [4]byte
+	for _, field := range []string{req.RequestID, req.TicketID, req.Operation, req.NodeID} {
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(field)))
+		h.Write(lenBuf[:])
+		h.Write([]byte(field))
+	}
+
+	var tsBuf [8]byte
+	binary.BigEndian.PutUint64(tsBuf[:], uint64(req.Timestamp))
+	h.Write(tsBuf[:])
+
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(req.Data)))
+	h.Write(lenBuf[:])
+	h.Write(req.Data)
+
+	return hex.EncodeToString(h.Sum(nil))
 }
