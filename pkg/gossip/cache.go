@@ -3,6 +3,7 @@ package gossip
 import (
 	"container/list"
 	"hash/fnv"
+	"math"
 	"sync"
 )
 
@@ -122,6 +123,22 @@ func (mc *MessageCache) evict() {
 			delete(mc.cache, entry.key)
 		}
 	}
+
+	// The bloom filter still carries bits for evicted keys. Once it has more
+	// insertions than live entries, rebuild it from the surviving keys so the
+	// false-positive rate stays bounded.
+	if mc.bloom.Count() > mc.lru.Len() {
+		mc.rebuildBloom()
+	}
+}
+
+// rebuildBloom replaces the bloom filter with one built from the live cache.
+// The caller must hold mc.mu.
+func (mc *MessageCache) rebuildBloom() {
+	mc.bloom = NewBloomFilter(mc.capacity, BloomFilterFPRate)
+	for key := range mc.cache {
+		mc.bloom.Add(key)
+	}
 }
 
 // Clear removes all items from the cache
@@ -139,34 +156,54 @@ type BloomFilter struct {
 	bits      []bool
 	size      int
 	hashCount int
+	count     int
+	mtx       sync.RWMutex
 }
 
-// NewBloomFilter creates a new bloom filter
+// NewBloomFilter creates a new bloom filter sized for capacity elements at the
+// requested false-positive rate.
 func NewBloomFilter(capacity int, fpRate float64) *BloomFilter {
-	// Calculate optimal size and hash count
-	// m = -n*ln(p) / (ln(2)^2)
-	// k = (m/n) * ln(2)
+	if capacity <= 0 {
+		capacity = 1
+	}
+	if fpRate <= 0 || fpRate >= 1 {
+		fpRate = 0.01
+	}
 
-	size := capacity * 10 // Simplified: 10 bits per element
-	hashCount := 7        // Simplified: use 7 hash functions
+	// m = -n*ln(p) / (ln(2)^2), k = (m/n)*ln(2)
+	m := int(math.Ceil(-float64(capacity) * math.Log(fpRate) / (math.Ln2 * math.Ln2)))
+	if m < 8 {
+		m = 8
+	}
+	k := int(math.Round(float64(m) / float64(capacity) * math.Ln2))
+	if k < 1 {
+		k = 1
+	}
 
 	return &BloomFilter{
-		bits:      make([]bool, size),
-		size:      size,
-		hashCount: hashCount,
+		bits:      make([]bool, m),
+		size:      m,
+		hashCount: k,
 	}
 }
 
 // Add adds an element to the bloom filter
 func (bf *BloomFilter) Add(key string) {
+	bf.mtx.Lock()
+	defer bf.mtx.Unlock()
+
 	hashes := bf.getHashes(key)
 	for _, h := range hashes {
 		bf.bits[h%bf.size] = true
 	}
+	bf.count++
 }
 
 // Contains checks if an element might be in the set
 func (bf *BloomFilter) Contains(key string) bool {
+	bf.mtx.RLock()
+	defer bf.mtx.RUnlock()
+
 	hashes := bf.getHashes(key)
 	for _, h := range hashes {
 		if !bf.bits[h%bf.size] {
@@ -174,6 +211,13 @@ func (bf *BloomFilter) Contains(key string) bool {
 		}
 	}
 	return true
+}
+
+// Count returns the number of keys added since the filter was created.
+func (bf *BloomFilter) Count() int {
+	bf.mtx.RLock()
+	defer bf.mtx.RUnlock()
+	return bf.count
 }
 
 // getHashes generates multiple hash values for a key using FNV-1a.
