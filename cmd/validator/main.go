@@ -522,6 +522,12 @@ func (n *ValidatorNode) setupHandlers() {
 	// Register state handler - enables state synchronization via gossip
 	router.RegisterStateHandler(n.handleStateUpdate)
 
+	// Gossip envelopes are relayed by peers, so the outer wrapper is unsigned;
+	// the signed application payload inside is verified before use.
+	router.RegisterGossipHandler(func(payload []byte, sender peer.ID) error {
+		return n.gossipEngine.ReceivePayload(payload, sender)
+	})
+
 	// Set router on P2P host
 	n.p2pHost.SetRouter(router)
 
@@ -537,10 +543,23 @@ func (n *ValidatorNode) setupHandlers() {
 	// Register state machine handler
 	n.stateMachine.RegisterHandler(n.persistStateChange)
 
-	// Register gossip handler
+	// Register gossip handler. Gossip relays the application payload verbatim,
+	// so the signed envelope inside is verified before the update is applied.
 	n.gossipEngine.RegisterHandler(func(msg *gossip.Message) error {
-		// Handle gossip message
-		return nil
+		verified, err := consensus.VerifyMessage(msg.Payload)
+		if err != nil {
+			return fmt.Errorf("gossip: invalid payload signature: %w", err)
+		}
+		if verified.Type != pb.ValidatorMessage_STATE_UPDATE {
+			return fmt.Errorf("gossip: unsupported payload type %v", verified.Type)
+		}
+
+		update := &pb.StateUpdate{}
+		if err := proto.Unmarshal(verified.Payload, update); err != nil {
+			return fmt.Errorf("gossip: failed to unmarshal state update: %w", err)
+		}
+
+		return n.handleStateUpdate(update)
 	})
 
 	// Register peer discovery callback
