@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Hetti219/DTVN/internal/crypto"
 	"github.com/Hetti219/DTVN/pkg/api"
 	"github.com/Hetti219/DTVN/pkg/consensus"
 	"github.com/Hetti219/DTVN/pkg/gossip"
@@ -55,6 +56,7 @@ type ValidatorNode struct {
 	stateMachine  *state.StateMachine
 	stateNotifier *state.StateNotifier
 	storage       *storage.Store
+	identity      *crypto.Identity
 	apiServer     *api.Server
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -169,6 +171,16 @@ func NewValidatorNode(cfg *Config) (*ValidatorNode, error) {
 		return nil, fmt.Errorf("failed to initialize storage: %w", err)
 	}
 
+	// Load (or create) the per-node consensus signing identity. Unlike the
+	// libp2p host key, this key is random per node and never derived from the
+	// shared cluster seed, so no node can forge another node's votes.
+	identity, err := crypto.LoadOrCreateIdentity(cfg.DataDir)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to load consensus identity: %w", err)
+	}
+	identity.NodeID = cfg.NodeID
+
 	// Initialize P2P host with deterministic key based on node ID
 	p2pHost, err := network.NewP2PHost(ctx, &network.Config{
 		ListenPort:    cfg.ListenPort,
@@ -279,6 +291,7 @@ func NewValidatorNode(cfg *Config) (*ValidatorNode, error) {
 		stateMachine:  stateMachine,
 		stateNotifier: stateNotifier,
 		storage:       store,
+		identity:      identity,
 		ctx:           ctx,
 		cancel:        cancel,
 	}
@@ -464,9 +477,11 @@ func (n *ValidatorNode) setupHandlers() {
 	// Create message router
 	router := network.NewMessageRouter()
 
-	// Register PBFT handler - routes network messages to consensus layer
-	router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, payload []byte) error {
-		return n.pbftNode.HandleNetworkMessage(int32(msgType), payload)
+	// Register PBFT handler - routes network messages to consensus layer.
+	// Votes are signature-verified at the router and bound to the
+	// authenticated transport peer inside the consensus node.
+	router.RegisterPBFTHandler(func(msgType pb.ValidatorMessage_Type, data []byte, sender peer.ID) error {
+		return n.pbftNode.HandleNetworkMessage(msgType, data, sender)
 	})
 
 	// Register state handler - enables state synchronization via gossip
@@ -571,17 +586,10 @@ func (n *ValidatorNode) publishStateUpdate(ticketID string, ticketState state.Ti
 		return fmt.Errorf("failed to marshal state update: %w", err)
 	}
 
-	// Wrap in ValidatorMessage
-	msg := &pb.ValidatorMessage{
-		Type:      pb.ValidatorMessage_STATE_UPDATE,
-		Payload:   payload,
-		SenderId:  n.nodeID,
-		Timestamp: time.Now().Unix(),
-	}
-
-	data, err := proto.Marshal(msg)
+	// Wrap in a signed ValidatorMessage envelope
+	data, err := consensus.SignMessage(n.identity, pb.ValidatorMessage_STATE_UPDATE, payload, time.Now().Unix())
 	if err != nil {
-		return fmt.Errorf("failed to marshal ValidatorMessage: %w", err)
+		return fmt.Errorf("failed to sign state update: %w", err)
 	}
 
 	// Publish via gossip
@@ -664,17 +672,10 @@ func (n *ValidatorNode) replicateState(req *consensus.Request) error {
 		return fmt.Errorf("failed to marshal state update: %w", err)
 	}
 
-	// Wrap in ValidatorMessage with STATE_UPDATE type
-	msg := &pb.ValidatorMessage{
-		Type:      pb.ValidatorMessage_STATE_UPDATE,
-		Payload:   payload,
-		SenderId:  n.nodeID,
-		Timestamp: time.Now().Unix(),
-	}
-
-	data, err := proto.Marshal(msg)
+	// Wrap in a signed ValidatorMessage envelope with STATE_UPDATE type
+	data, err := consensus.SignMessage(n.identity, pb.ValidatorMessage_STATE_UPDATE, payload, time.Now().Unix())
 	if err != nil {
-		return fmt.Errorf("failed to marshal ValidatorMessage: %w", err)
+		return fmt.Errorf("failed to sign state update: %w", err)
 	}
 
 	// Broadcast directly to ALL peers (reliable delivery, not probabilistic gossip)
@@ -736,17 +737,10 @@ func (n *ValidatorNode) requestStateSync(peerID peer.ID) {
 		return
 	}
 
-	// Wrap in ValidatorMessage
-	msg := &pb.ValidatorMessage{
-		Type:      pb.ValidatorMessage_STATE_SYNC_REQUEST,
-		Payload:   payload,
-		SenderId:  n.nodeID,
-		Timestamp: time.Now().Unix(),
-	}
-
-	data, err := proto.Marshal(msg)
+	// Wrap in a signed ValidatorMessage envelope
+	data, err := consensus.SignMessage(n.identity, pb.ValidatorMessage_STATE_SYNC_REQUEST, payload, time.Now().Unix())
 	if err != nil {
-		fmt.Printf("StateSync: Failed to marshal ValidatorMessage: %v\n", err)
+		fmt.Printf("StateSync: Failed to sign ValidatorMessage: %v\n", err)
 		return
 	}
 
@@ -820,17 +814,10 @@ func (n *ValidatorNode) handleStateSyncRequest(payload []byte) error {
 		return fmt.Errorf("failed to marshal state sync response: %w", err)
 	}
 
-	// Wrap in ValidatorMessage
-	msg := &pb.ValidatorMessage{
-		Type:      pb.ValidatorMessage_STATE_SYNC_RESPONSE,
-		Payload:   responsePayload,
-		SenderId:  n.nodeID,
-		Timestamp: time.Now().Unix(),
-	}
-
-	data, err := proto.Marshal(msg)
+	// Wrap in a signed ValidatorMessage envelope
+	data, err := consensus.SignMessage(n.identity, pb.ValidatorMessage_STATE_SYNC_RESPONSE, responsePayload, time.Now().Unix())
 	if err != nil {
-		return fmt.Errorf("failed to marshal ValidatorMessage: %w", err)
+		return fmt.Errorf("failed to sign ValidatorMessage: %w", err)
 	}
 
 	// Send response back to requester
@@ -1062,10 +1049,10 @@ func (n *ValidatorNode) broadcastClientRequest(req *consensus.Request) ([]byte, 
 		return nil, fmt.Errorf("failed to serialize request: %w", err)
 	}
 
-	// Wrap in ValidatorMessage with CLIENT_REQUEST type
-	msgData, err := consensus.SerializePBFTMessage(pb.ValidatorMessage_CLIENT_REQUEST, payload, n.nodeID)
+	// Wrap in a signed ValidatorMessage envelope with CLIENT_REQUEST type
+	msgData, err := consensus.SignMessage(n.identity, pb.ValidatorMessage_CLIENT_REQUEST, payload, time.Now().UnixNano())
 	if err != nil {
-		return nil, fmt.Errorf("failed to wrap client request: %w", err)
+		return nil, fmt.Errorf("failed to sign client request: %w", err)
 	}
 
 	// Broadcast to all peers (primary will pick it up)
@@ -1231,6 +1218,7 @@ func (n *ValidatorNode) GetNodeCryptoInfo() map[string]interface{} {
 		"key_algorithm":      keyAlgorithm,
 		"transport_security": []string{"noise", "tls-1.3"},
 		"listen_addresses":   addrStrs,
+		"consensus_pubkey":   n.identity.PublicKeyHex(),
 	}
 }
 
