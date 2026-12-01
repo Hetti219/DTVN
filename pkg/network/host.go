@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	internalcrypto "github.com/Hetti219/DTVN/internal/crypto"
+	"github.com/Hetti219/DTVN/internal/metrics"
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/control"
@@ -261,6 +262,7 @@ func NewP2PHost(ctx context.Context, cfg *Config) (*P2PHost, error) {
 				fmt.Printf("P2P: ✅ Peer connected: %s\n", peerID)
 			}
 			p2pHost.mu.Unlock()
+			metrics.PeerCount.Set(float64(p2pHost.GetPeerCount()))
 		},
 		DisconnectedF: func(n network.Network, conn network.Conn) {
 			peerID := conn.RemotePeer()
@@ -271,6 +273,7 @@ func NewP2PHost(ctx context.Context, cfg *Config) (*P2PHost, error) {
 				p2pHost.mu.Unlock()
 				fmt.Printf("P2P: ❌ Peer disconnected: %s\n", peerID)
 			}
+			metrics.PeerCount.Set(float64(p2pHost.GetPeerCount()))
 		},
 	})
 
@@ -334,6 +337,9 @@ func (p *P2PHost) SendMessage(ctx context.Context, peerID peer.ID, data []byte) 
 	if _, err := stream.Write(data); err != nil {
 		return fmt.Errorf("failed to write message data: %w", err)
 	}
+
+	metrics.NetworkMessagesSent.Inc()
+	metrics.NetworkBytesTransmitted.Add(float64(len(data)))
 
 	// Update stats
 	p.mu.Lock()
@@ -478,6 +484,9 @@ func (p *P2PHost) handleStream(stream network.Stream) {
 		fmt.Printf("Error reading message data from peer %s: %v\n", peerID, err)
 		return
 	}
+
+	metrics.NetworkMessagesReceived.Inc()
+	metrics.NetworkBytesTransmitted.Add(float64(len(data)))
 
 	// Update stats
 	p.mu.Lock()
