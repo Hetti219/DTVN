@@ -141,40 +141,6 @@ message GossipMessage {
   int64 timestamp = 5;
 }
 
-// PeerInfo for peer discovery
-message PeerInfo {
-  string peer_id = 1;
-  repeated string addresses = 2;
-  int64 last_seen = 3;
-  bool is_validator = 4;
-}
-
-// HealthCheck message
-message HealthCheck {
-  string node_id = 1;
-  int64 timestamp = 2;
-  NodeStatus status = 3;
-  NetworkStats stats = 4;
-}
-
-// NodeStatus represents current node status
-message NodeStatus {
-  bool is_healthy = 1;
-  int64 current_view = 2;
-  int64 current_sequence = 3;
-  int32 connected_peers = 4;
-  string role = 5;
-}
-
-// NetworkStats for monitoring
-message NetworkStats {
-  int64 messages_sent = 1;
-  int64 messages_received = 2;
-  int64 consensus_rounds = 3;
-  int64 failed_consensus = 4;
-  double avg_latency_ms = 5;
-}
-
 // StateSyncRequest message for requesting state from peers
 message StateSyncRequest {
   string requester_id = 1;
