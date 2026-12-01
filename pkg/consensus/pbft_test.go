@@ -1175,6 +1175,112 @@ func TestHandleNewViewRejectsNonPrimary(t *testing.T) {
 	assert.Equal(t, int64(0), node.GetView())
 }
 
+// outboundEnvelopes waits for and decodes every message the node broadcast.
+func outboundEnvelopes(t *testing.T, broadcaster *MockBroadcaster) []*pb.ValidatorMessage {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		broadcaster.mu.Lock()
+		defer broadcaster.mu.Unlock()
+		return len(broadcaster.messages) > 0
+	}, time.Second, 10*time.Millisecond, "expected outbound consensus messages")
+
+	broadcaster.mu.Lock()
+	raw := append([][]byte(nil), broadcaster.messages...)
+	broadcaster.mu.Unlock()
+
+	envelopes := make([]*pb.ValidatorMessage, 0, len(raw))
+	for _, data := range raw {
+		msg, err := DeserializeValidatorMessage(data)
+		require.NoError(t, err)
+		envelopes = append(envelopes, msg)
+	}
+	return envelopes
+}
+
+// TestByzantineInvalidDigestEmitsBogusPrepare verifies that the test-only
+// invalid-digest behaviour produces a vote for a digest nobody proposed.
+func TestByzantineInvalidDigestEmitsBogusPrepare(t *testing.T) {
+	identity, err := crypto.LoadOrCreateIdentity(t.TempDir())
+	require.NoError(t, err)
+	identity.NodeID = "node0"
+
+	broadcaster := NewMockBroadcaster(0)
+	node, err := NewPBFTNode(context.Background(), &Config{
+		NodeID:     "node0",
+		TotalNodes: 1,
+		IsPrimary:  true,
+		Identity:   identity,
+		Byzantine:  []string{"invalid-digest"},
+	}, broadcaster)
+	require.NoError(t, err)
+	defer node.Close()
+
+	node.Start()
+	require.NoError(t, node.ProposeRequest(&Request{
+		RequestID: "req-1", TicketID: "ticket-1",
+		Operation: "VALIDATE", Timestamp: time.Now().Unix(),
+	}))
+
+	var prePrepareDigest, prepareDigest string
+	for _, msg := range outboundEnvelopes(t, broadcaster) {
+		switch msg.Type {
+		case pb.ValidatorMessage_PRE_PREPARE:
+			prePrepare, err := DeserializePrePrepare(msg.Payload)
+			require.NoError(t, err)
+			prePrepareDigest = prePrepare.Digest
+		case pb.ValidatorMessage_PREPARE:
+			prepare, err := DeserializePrepare(msg.Payload)
+			require.NoError(t, err)
+			prepareDigest = prepare.Digest
+		}
+	}
+
+	require.NotEmpty(t, prePrepareDigest)
+	require.NotEmpty(t, prepareDigest)
+	assert.NotEqual(t, prePrepareDigest, prepareDigest,
+		"the Byzantine node must not vote for the proposed digest")
+	assert.Contains(t, prepareDigest, "byzantine")
+}
+
+// TestByzantineEquivocateEmitsConflictingPrepares verifies that the test-only
+// equivocate behaviour votes for two different digests.
+func TestByzantineEquivocateEmitsConflictingPrepares(t *testing.T) {
+	identity, err := crypto.LoadOrCreateIdentity(t.TempDir())
+	require.NoError(t, err)
+	identity.NodeID = "node0"
+
+	broadcaster := NewMockBroadcaster(0)
+	node, err := NewPBFTNode(context.Background(), &Config{
+		NodeID:     "node0",
+		TotalNodes: 1,
+		IsPrimary:  true,
+		Identity:   identity,
+		Byzantine:  []string{"equivocate"},
+	}, broadcaster)
+	require.NoError(t, err)
+	defer node.Close()
+
+	node.Start()
+	require.NoError(t, node.ProposeRequest(&Request{
+		RequestID: "req-1", TicketID: "ticket-1",
+		Operation: "VALIDATE", Timestamp: time.Now().Unix(),
+	}))
+
+	digests := map[string]struct{}{}
+	for _, msg := range outboundEnvelopes(t, broadcaster) {
+		if msg.Type != pb.ValidatorMessage_PREPARE {
+			continue
+		}
+		prepare, err := DeserializePrepare(msg.Payload)
+		require.NoError(t, err)
+		digests[prepare.Digest] = struct{}{}
+	}
+
+	assert.GreaterOrEqual(t, len(digests), 2,
+		"equivocation must emit PREPARE votes for at least two digests")
+}
+
 // TestGetters tests getter methods
 func TestGetters(t *testing.T) {
 	t.Run("GetView", func(t *testing.T) {

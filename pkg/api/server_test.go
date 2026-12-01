@@ -28,6 +28,8 @@ type MockValidator struct {
 	getPeersErr   error
 	getConfigErr  error
 	stats         map[string]interface{}
+	blockedPeer   string
+	unblockedPeer string
 }
 
 func NewMockValidator() *MockValidator {
@@ -169,6 +171,58 @@ func (m *MockValidator) GetStorageEntries() map[string]interface{} {
 		"total_tickets": 0,
 		"db_stats":      map[string]interface{}{},
 	}
+}
+
+func (m *MockValidator) BlockPeer(peerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.blockedPeer = peerID
+	return nil
+}
+
+func (m *MockValidator) UnblockPeer(peerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.unblockedPeer = peerID
+	return nil
+}
+
+// TestDebugPeerEndpoints verifies that the test-only partition endpoints are
+// registered only in debug mode and reach the validator.
+func TestDebugPeerEndpoints(t *testing.T) {
+	validator := NewMockValidator()
+	server, err := NewServer(context.Background(), &Config{
+		Address: "localhost",
+		Port:    8080,
+		Debug:   true,
+	}, validator)
+	require.NoError(t, err)
+
+	body, err := json.Marshal(PeerRequest{PeerID: "peer-x"})
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/debug/block-peer", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/debug/unblock-peer", bytes.NewReader(body))
+	rec = httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	validator.mu.RLock()
+	assert.Equal(t, "peer-x", validator.blockedPeer)
+	assert.Equal(t, "peer-x", validator.unblockedPeer)
+	validator.mu.RUnlock()
+
+	// Without debug, the endpoints must not exist.
+	prod, err := NewServer(context.Background(), &Config{Address: "localhost", Port: 8080}, validator)
+	require.NoError(t, err)
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/debug/block-peer", bytes.NewReader(body))
+	rec = httptest.NewRecorder()
+	prod.router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 // Helper function to create a test server

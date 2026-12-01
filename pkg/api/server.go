@@ -41,6 +41,7 @@ type Server struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	apiKey     string
+	debug      bool
 }
 
 // ValidatorInterface defines the interface for validator operations
@@ -57,6 +58,8 @@ type ValidatorInterface interface {
 	GetConsensusLogs() ([]interface{}, error)
 	GetNodeCryptoInfo() map[string]interface{}
 	GetStorageEntries() map[string]interface{}
+	BlockPeer(peerID string) error
+	UnblockPeer(peerID string) error
 }
 
 // Config holds API server configuration
@@ -65,6 +68,7 @@ type Config struct {
 	Port       int
 	EnableCORS bool
 	APIKey     string // Optional API key for authentication (empty = no auth)
+	Debug      bool   // Expose test-only debug endpoints
 }
 
 // Request/Response structures
@@ -110,6 +114,7 @@ func NewServer(ctx context.Context, cfg *Config, validator ValidatorInterface) (
 		ctx:       serverCtx,
 		cancel:    cancel,
 		apiKey:    cfg.APIKey,
+		debug:     cfg.Debug,
 	}
 
 	// Setup routes
@@ -153,6 +158,12 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/consensus/logs", s.handleGetConsensusLogs).Methods("GET")
 	api.HandleFunc("/node/crypto", s.handleGetNodeCrypto).Methods("GET")
 	api.HandleFunc("/storage/entries", s.handleGetStorageEntries).Methods("GET")
+
+	// Test-only endpoints for in-process network partitioning.
+	if s.debug {
+		api.HandleFunc("/debug/block-peer", s.handleBlockPeer).Methods("POST")
+		api.HandleFunc("/debug/unblock-peer", s.handleUnblockPeer).Methods("POST")
+	}
 
 	// Health check
 	s.router.HandleFunc("/health", s.handleHealthCheck).Methods("GET")
@@ -333,6 +344,47 @@ func (s *Server) handleGetNodeCrypto(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetStorageEntries(w http.ResponseWriter, r *http.Request) {
 	entries := s.validator.GetStorageEntries()
 	s.sendSuccess(w, "Storage entries retrieved successfully", entries)
+}
+
+// PeerRequest is the request body of the debug block/unblock endpoints.
+type PeerRequest struct {
+	PeerID string `json:"peer_id"`
+}
+
+func (s *Server) handleBlockPeer(w http.ResponseWriter, r *http.Request) {
+	s.handlePeerGate(w, r, true)
+}
+
+func (s *Server) handleUnblockPeer(w http.ResponseWriter, r *http.Request) {
+	s.handlePeerGate(w, r, false)
+}
+
+func (s *Server) handlePeerGate(w http.ResponseWriter, r *http.Request, block bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+
+	var req PeerRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.sendError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if req.PeerID == "" {
+		s.sendError(w, http.StatusBadRequest, "peer_id is required")
+		return
+	}
+
+	action := "block"
+	apply := s.validator.BlockPeer
+	if !block {
+		action = "unblock"
+		apply = s.validator.UnblockPeer
+	}
+
+	if err := apply(req.PeerID); err != nil {
+		s.sendError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to %s peer: %v", action, err))
+		return
+	}
+
+	s.sendSuccess(w, fmt.Sprintf("Peer %s %sed", req.PeerID, action), nil)
 }
 
 func (s *Server) handleHealthCheck(w http.ResponseWriter, r *http.Request) {
