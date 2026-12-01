@@ -6,6 +6,12 @@ import (
 	"time"
 )
 
+// QuorumSize returns the PBFT quorum (2f+1) for the given node count.
+func QuorumSize(totalNodes int) int {
+	f := (totalNodes - 1) / 3
+	return 2*f + 1
+}
+
 // TestCluster manages a cluster of test nodes
 type TestCluster struct {
 	Nodes           []*TestNode
@@ -133,6 +139,103 @@ func (c *TestCluster) Start() error {
 	return c.WaitForHealthy(2 * time.Minute)
 }
 
+// SeedTickets seeds the deterministic test ticket set on every healthy node.
+func (c *TestCluster) SeedTickets() error {
+	for _, node := range c.Nodes {
+		if !node.IsHealthy() {
+			continue
+		}
+		if err := node.SeedTickets(); err != nil {
+			return fmt.Errorf("failed to seed node %s: %w", node.ID, err)
+		}
+	}
+	return nil
+}
+
+// PartitionNodes blocks all connections between the two node groups without
+// stopping any process.
+func (c *TestCluster) PartitionNodes(groupA, groupB []int) error {
+	return c.setPartition(groupA, groupB, true)
+}
+
+// HealPartitions re-enables connections between the two node groups.
+func (c *TestCluster) HealPartitions(groupA, groupB []int) error {
+	return c.setPartition(groupA, groupB, false)
+}
+
+func (c *TestCluster) setPartition(groupA, groupB []int, block bool) error {
+	for _, i := range groupA {
+		nodeA, err := c.GetNode(i)
+		if err != nil {
+			return err
+		}
+		peerA, err := GetPeerIDForNode(nodeA.ID)
+		if err != nil {
+			return err
+		}
+
+		for _, j := range groupB {
+			nodeB, err := c.GetNode(j)
+			if err != nil {
+				return err
+			}
+			peerB, err := GetPeerIDForNode(nodeB.ID)
+			if err != nil {
+				return err
+			}
+
+			var applyA, applyB func(string) error
+			if block {
+				applyA, applyB = nodeA.BlockPeer, nodeB.BlockPeer
+			} else {
+				applyA, applyB = nodeA.UnblockPeer, nodeB.UnblockPeer
+			}
+
+			if err := applyA(peerB.String()); err != nil {
+				return fmt.Errorf("node %s: %w", nodeA.ID, err)
+			}
+			if err := applyB(peerA.String()); err != nil {
+				return fmt.Errorf("node %s: %w", nodeB.ID, err)
+			}
+		}
+	}
+	return nil
+}
+
+// WaitForFullMesh waits until every healthy node reports connections to all of
+// its peers.
+func (c *TestCluster) WaitForFullMesh(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	expected := len(c.Nodes) - 1
+
+	for {
+		connected := 0
+		for _, node := range c.Nodes {
+			if !node.IsHealthy() {
+				continue
+			}
+			stats, err := node.GetStats()
+			if err != nil {
+				continue
+			}
+			peers, ok := stats["peer_count"].(float64)
+			if ok && int(peers) >= expected {
+				connected++
+			}
+		}
+
+		if connected == len(c.Nodes) {
+			return nil
+		}
+
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timeout waiting for full mesh: %d/%d nodes have %d peers",
+				connected, len(c.Nodes), expected)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
 // Stop stops all nodes in the cluster
 func (c *TestCluster) Stop() error {
 	var wg sync.WaitGroup
@@ -218,7 +321,7 @@ func (c *TestCluster) WaitForHealthy(timeout time.Duration) error {
 func (c *TestCluster) WaitForConsensus(ticketID string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 
-	requiredNodes := (len(c.Nodes) * 2 / 3) + 1 // 2f+1
+	requiredNodes := QuorumSize(len(c.Nodes)) // 2f+1
 	fmt.Printf("Waiting for consensus on ticket %s (need %d/%d nodes)\n", ticketID, requiredNodes, len(c.Nodes))
 
 	for {

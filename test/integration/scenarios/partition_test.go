@@ -13,7 +13,38 @@ import (
 	"github.com/Hetti219/DTVN/test/integration/testutil"
 )
 
-// TestNetworkPartitionRecovery tests that the system can recover from network partitions
+// ticketState returns the state reported by a node, or "" when the ticket is
+// missing or the response is malformed.
+func ticketState(node *testutil.TestNode, ticketID string) string {
+	ticketData, err := node.GetTicket(ticketID)
+	if err != nil {
+		return ""
+	}
+	data, ok := ticketData["data"].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	state, _ := data["State"].(string)
+	return state
+}
+
+// countValidated counts nodes in the given groups reporting VALIDATED.
+func countValidated(cluster *testutil.TestCluster, indices []int, ticketID string) int {
+	count := 0
+	for _, i := range indices {
+		node, err := cluster.GetNode(i)
+		if err != nil || !node.IsHealthy() {
+			continue
+		}
+		if ticketState(node, ticketID) == "VALIDATED" {
+			count++
+		}
+	}
+	return count
+}
+
+// TestNetworkPartitionRecovery tests that the system can recover from a
+// network partition without restarting any process.
 func TestNetworkPartitionRecovery(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
@@ -21,6 +52,7 @@ func TestNetworkPartitionRecovery(t *testing.T) {
 
 	cfg := integration.PartitionTestConfig()
 	cfg.NumNodes = 9
+	cfg.ConsensusWaitTime = 15 * time.Second
 
 	clusterCfg := &testutil.ClusterConfig{
 		NumNodes:        cfg.NumNodes,
@@ -44,165 +76,92 @@ func TestNetworkPartitionRecovery(t *testing.T) {
 	err = cluster.Start()
 	require.NoError(t, err, "Failed to start cluster")
 	time.Sleep(cfg.NodeStartupDelay)
+	require.NoError(t, cluster.SeedTickets(), "Failed to seed tickets")
 
-	fmt.Println("Testing network partition recovery")
+	fmt.Println("Testing network partition recovery (in-process)")
 
-	// Phase 1: Validate ticket before partition
+	// Phase 1: Validate a ticket before the partition.
 	ticket1 := fixtures.GenerateTicket(cfg.TicketPrefix, 1)
 	node, err := cluster.GetNode(1)
 	require.NoError(t, err)
 
-	err = node.ValidateTicket(ticket1.ID, ticket1.Data)
-	require.NoError(t, err, "Pre-partition validation failed")
-
-	err = cluster.WaitForConsensus(ticket1.ID, cfg.ConsensusWaitTime)
-	require.NoError(t, err, "Pre-partition consensus failed")
-
+	require.NoError(t, node.ValidateTicket(ticket1.ID, ticket1.Data), "Pre-partition validation failed")
+	require.NoError(t, cluster.WaitForConsensus(ticket1.ID, cfg.ConsensusWaitTime), "Pre-partition consensus failed")
 	fmt.Println("✓ Phase 1: Pre-partition validation successful")
 
-	// Phase 2: Simulate partition by stopping some nodes
-	// Create two partitions: majority (6 nodes) and minority (3 nodes)
-	partitionSize := 3
-	fmt.Printf("Creating partition: stopping %d nodes\n", partitionSize)
-
-	partitionedNodes := make([]*testutil.TestNode, 0, partitionSize)
-	for i := cfg.NumNodes - partitionSize; i < cfg.NumNodes; i++ {
-		n, err := cluster.GetNode(i)
-		if err != nil {
-			continue
-		}
-		if err := n.Stop(); err != nil {
-			t.Logf("Failed to stop node %d: %v", i, err)
-		} else {
-			partitionedNodes = append(partitionedNodes, n)
-			fmt.Printf("Stopped node %d\n", i)
-		}
-	}
-
+	// Phase 2: Partition majority (6 nodes) from minority (3 nodes) without
+	// stopping any process.
+	majority := []int{0, 1, 2, 3, 4, 5}
+	minority := []int{6, 7, 8}
+	require.NoError(t, cluster.PartitionNodes(majority, minority), "Failed to partition the network")
 	time.Sleep(2 * time.Second)
+	fmt.Println("✓ Phase 2: Network partitioned in-process")
 
-	// Phase 3: Validate ticket in majority partition
+	// Phase 3: The majority still has quorum and must commit.
 	ticket2 := fixtures.GenerateTicket(cfg.TicketPrefix, 2)
 	majorityNode, err := cluster.GetNode(1)
 	require.NoError(t, err)
-
-	err = majorityNode.ValidateTicket(ticket2.ID, ticket2.Data)
-	assert.NoError(t, err, "During-partition validation should succeed in majority")
+	require.NoError(t, majorityNode.ValidateTicket(ticket2.ID, ticket2.Data),
+		"During-partition validation should succeed in the majority")
 
 	time.Sleep(cfg.ConsensusWaitTime)
 
-	// Check that majority partition reached consensus
-	healthyCount := 0
-	validatedCount := 0
-	for i := 0; i < cfg.NumNodes-partitionSize; i++ {
-		n, err := cluster.GetNode(i)
-		if err != nil || !n.IsHealthy() {
-			continue
-		}
-		healthyCount++
+	requiredQuorum := testutil.QuorumSize(cfg.NumNodes)
+	majorityValidated := countValidated(cluster, majority, ticket2.ID)
+	minorityValidated := countValidated(cluster, minority, ticket2.ID)
+	fmt.Printf("During partition: majority=%d/%d, minority=%d/%d (quorum %d)\n",
+		majorityValidated, len(majority), minorityValidated, len(minority), requiredQuorum)
 
-		ticketData, err := n.GetTicket(ticket2.ID)
-		if err != nil {
-			continue
-		}
+	assert.GreaterOrEqual(t, majorityValidated, requiredQuorum,
+		"majority partition should reach consensus")
+	assert.Less(t, minorityValidated, requiredQuorum,
+		"minority partition must not reach consensus alone")
+	fmt.Println("✓ Phase 3: Majority committed while the minority was isolated")
 
-		if data, ok := ticketData["data"].(map[string]interface{}); ok {
-			if state, ok := data["State"].(string); ok {
-				if state == "VALIDATED" {
-					validatedCount++
-				}
+	// Phase 4: Heal the partition; discovery must reconnect the nodes.
+	require.NoError(t, cluster.HealPartitions(majority, minority), "Failed to heal the partition")
+	require.NoError(t, cluster.WaitForFullMesh(45*time.Second), "Nodes failed to reconnect after healing")
+	fmt.Println("✓ Phase 4: Partition healed and full mesh restored")
+
+	// Phase 5: State sync must reconcile the isolated nodes.
+	require.Eventually(t, func() bool {
+		for i := 0; i < cfg.NumNodes; i++ {
+			n, err := cluster.GetNode(i)
+			if err != nil || !n.IsHealthy() {
+				return false
+			}
+			if ticketState(n, ticket2.ID) != "VALIDATED" {
+				return false
 			}
 		}
-	}
+		return true
+	}, 45*time.Second, time.Second,
+		"all nodes must converge on the state committed during the partition")
 
-	fmt.Printf("During partition: %d/%d nodes validated ticket\n",
-		validatedCount, healthyCount)
-	assert.Greater(t, validatedCount, 0,
-		"Majority partition should reach consensus")
-
-	fmt.Println("✓ Phase 2: During-partition validation successful in majority")
-
-	// Phase 4: Heal partition by restarting nodes
-	fmt.Println("Healing partition: restarting stopped nodes")
-	for _, n := range partitionedNodes {
-		if err := n.Start(cfg.ValidatorBinary); err != nil {
-			t.Logf("Failed to restart node: %v", err)
-		}
-	}
-
-	// Wait for nodes to rejoin and sync
-	time.Sleep(cfg.ConsensusWaitTime * 2)
-
-	err = cluster.WaitForHealthy(1 * time.Minute)
-	assert.NoError(t, err, "Nodes failed to become healthy after partition heal")
-
-	fmt.Println("✓ Phase 3: Partition healed")
-
-	// Wait for anti-entropy to propagate state to recovered nodes
-	// Anti-entropy runs every 5 seconds, so wait for 3-4 cycles
-	fmt.Println("Waiting for anti-entropy to propagate state (20s)...")
-	time.Sleep(20 * time.Second)
-
-	// Phase 5: Verify state reconciliation
-	fmt.Println("Verifying state reconciliation...")
-
-	// All nodes should now have ticket2
-	reconciledCount := 0
-	for i := 0; i < cfg.NumNodes; i++ {
-		n, err := cluster.GetNode(i)
-		if err != nil || !n.IsHealthy() {
-			continue
-		}
-
-		ticketData, err := n.GetTicket(ticket2.ID)
-		if err != nil {
-			t.Logf("Node %d missing ticket2: %v", i, err)
-			continue
-		}
-
-		if data, ok := ticketData["data"].(map[string]interface{}); ok {
-			if state, ok := data["State"].(string); ok {
-				if state == "VALIDATED" {
-					reconciledCount++
-				}
-			}
-		}
-	}
-
-	fmt.Printf("Post-reconciliation: %d nodes have ticket2\n", reconciledCount)
-	assert.GreaterOrEqual(t, reconciledCount, cfg.NumNodes-partitionSize,
-		"State not properly reconciled after partition heal")
-
-	// Check overall state consistency
 	consistency, err := cluster.CheckStateConsistency()
 	require.NoError(t, err)
 	fmt.Printf("Final state consistency: %.2f%%\n", consistency*100)
-
 	assert.GreaterOrEqual(t, consistency, 0.85,
 		"State consistency below threshold after partition recovery")
+	fmt.Println("✓ Phase 5: State reconciliation successful")
 
-	fmt.Println("✓ Phase 4: State reconciliation successful")
-
-	// Phase 6: Verify new validations work after recovery
+	// Phase 6: New validations must work after recovery.
 	ticket3 := fixtures.GenerateTicket(cfg.TicketPrefix, 3)
-	err = majorityNode.ValidateTicket(ticket3.ID, ticket3.Data)
-	assert.NoError(t, err, "Post-recovery validation failed")
-
-	err = cluster.WaitForConsensus(ticket3.ID, cfg.ConsensusWaitTime)
-	assert.NoError(t, err, "Post-recovery consensus failed")
-
-	fmt.Println("✓ Phase 5: Post-recovery validation successful")
-	fmt.Println("✓ Network partition recovery test passed")
+	require.NoError(t, majorityNode.ValidateTicket(ticket3.ID, ticket3.Data), "Post-recovery validation failed")
+	require.NoError(t, cluster.WaitForConsensus(ticket3.ID, cfg.ConsensusWaitTime), "Post-recovery consensus failed")
+	fmt.Println("✓ Phase 6: Post-recovery validation successful")
 }
 
-// TestSplitBrainScenario tests split-brain scenario where network is partitioned 50/50
+// TestSplitBrainScenario tests a 50/50 partition: neither side has quorum, so
+// no ticket may be validated until the partition heals.
 func TestSplitBrainScenario(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
 	}
 
 	cfg := integration.PartitionTestConfig()
-	cfg.NumNodes = 10 // Even number for 50/50 split
+	cfg.NumNodes = 10
+	cfg.ConsensusWaitTime = 15 * time.Second
 
 	clusterCfg := &testutil.ClusterConfig{
 		NumNodes:        cfg.NumNodes,
@@ -226,71 +185,40 @@ func TestSplitBrainScenario(t *testing.T) {
 	err = cluster.Start()
 	require.NoError(t, err, "Failed to start cluster")
 	time.Sleep(cfg.NodeStartupDelay)
+	require.NoError(t, cluster.SeedTickets(), "Failed to seed tickets")
 
-	fmt.Println("Testing split-brain scenario (50/50 partition)")
+	fmt.Println("Testing split-brain scenario (50/50 partition, in-process)")
 
-	// Create 50/50 split
-	partitionSize := cfg.NumNodes / 2
-	fmt.Printf("Creating 50/50 partition (%d nodes each)\n", partitionSize)
-
-	for i := partitionSize; i < cfg.NumNodes; i++ {
-		n, err := cluster.GetNode(i)
-		if err != nil {
-			continue
-		}
-		if err := n.Stop(); err != nil {
-			t.Logf("Failed to stop node %d: %v", i, err)
-		}
-	}
-
+	groupA := []int{0, 1, 2, 3, 4}
+	groupB := []int{5, 6, 7, 8, 9}
+	require.NoError(t, cluster.PartitionNodes(groupA, groupB), "Failed to partition the network")
 	time.Sleep(2 * time.Second)
 
-	// Try to validate in first partition (no quorum)
+	// The primary is in group A, but neither side has 2f+1 nodes.
 	ticket := fixtures.GenerateTicket(cfg.TicketPrefix, 1)
-	node, err := cluster.GetNode(1)
+	node, err := cluster.GetNode(0)
 	require.NoError(t, err)
 
 	err = node.ValidateTicket(ticket.ID, ticket.Data)
-	// May or may not succeed depending on implementation
-	// The key is that consensus should not be reached
-	// The ticket is not seeded in this scenario, so the error is the expected
-	// outcome; it is reported as a diagnostic only. The authoritative checks are
-	// the consensus-level assertions below.
-	t.Logf("validation in partitioned cluster returned: %v", err)
+	t.Logf("validation in split cluster returned: %v", err)
+	time.Sleep(2 * time.Second)
 
-	time.Sleep(cfg.ConsensusWaitTime)
+	requiredQuorum := testutil.QuorumSize(cfg.NumNodes)
+	aValidated := countValidated(cluster, groupA, ticket.ID)
+	bValidated := countValidated(cluster, groupB, ticket.ID)
+	fmt.Printf("Split-brain validated counts: groupA=%d, groupB=%d, required=%d\n",
+		aValidated, bValidated, requiredQuorum)
 
-	// Verify no consensus (neither partition has 2f+1)
-	validatedCount := 0
-	for i := 0; i < partitionSize; i++ {
-		n, err := cluster.GetNode(i)
-		if err != nil || !n.IsHealthy() {
-			continue
-		}
+	assert.Less(t, aValidated, requiredQuorum, "Split partition must not reach consensus alone")
+	assert.Less(t, bValidated, requiredQuorum, "Split partition must not reach consensus alone")
+	fmt.Println("✓ No consensus reached in either split partition")
 
-		ticketData, err := n.GetTicket(ticket.ID)
-		if err != nil {
-			continue
-		}
+	// Heal and verify the cluster becomes live again.
+	require.NoError(t, cluster.HealPartitions(groupA, groupB), "Failed to heal the partition")
+	require.NoError(t, cluster.WaitForFullMesh(60*time.Second), "Nodes failed to reconnect after healing")
 
-		if data, ok := ticketData["data"].(map[string]interface{}); ok {
-			if state, ok := data["State"].(string); ok {
-				if state == "VALIDATED" {
-					validatedCount++
-				}
-			}
-		}
-	}
-
-	// Neither partition should reach consensus (need 2f+1 = 7 for f=3)
-	requiredForConsensus := (cfg.NumNodes*2)/3 + 1
-	fmt.Printf("Validated count: %d, required for consensus: %d\n",
-		validatedCount, requiredForConsensus)
-
-	// In a proper split-brain, consensus should not be possible
-	// But we only check the first partition
-	assert.Less(t, validatedCount, requiredForConsensus,
-		"Split partition should not reach consensus alone")
-
-	fmt.Println("✓ Split-brain scenario test passed - no consensus in split partition")
+	require.NoError(t, node.ValidateTicket(ticket.ID, ticket.Data), "Validation must succeed after healing")
+	require.NoError(t, cluster.WaitForConsensus(ticket.ID, cfg.ConsensusWaitTime),
+		"Post-heal consensus failed")
+	fmt.Println("✓ Split-brain healed and consensus restored")
 }

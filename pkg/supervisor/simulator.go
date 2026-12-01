@@ -43,16 +43,17 @@ type SimulatorConfig struct {
 
 // SimulatorResults holds simulation results
 type SimulatorResults struct {
-	TotalTickets     int     `json:"total_tickets"`
-	ValidatedTickets int     `json:"validated_tickets"`
-	ConsensusRounds  int     `json:"consensus_rounds"`
-	SuccessfulRounds int     `json:"successful_rounds"`
-	FailedRounds     int     `json:"failed_rounds"`
-	SuccessRate      float64 `json:"success_rate"`
-	MessagesSent     int64   `json:"messages_sent"`
-	MessagesReceived int64   `json:"messages_received"`
-	PartitionEvents  int     `json:"partition_events"`
-	AverageLatencyMs float64 `json:"average_latency_ms"`
+	TotalTickets      int     `json:"total_tickets"`
+	ValidatedTickets  int     `json:"validated_tickets"`
+	ConsensusRounds   int     `json:"consensus_rounds"`
+	SuccessfulRounds  int     `json:"successful_rounds"`
+	FailedRounds      int     `json:"failed_rounds"`
+	SuccessRate       float64 `json:"success_rate"`
+	MessagesSent      int64   `json:"messages_sent"`
+	MessagesReceived  int64   `json:"messages_received"`
+	PartitionEvents   int     `json:"partition_events"`
+	AverageLatencyMs  float64 `json:"average_latency_ms"`
+	ByzantineDetected int     `json:"byzantine_detected"`
 }
 
 // SimulatorProgress holds current progress
@@ -383,6 +384,10 @@ func (s *SimulatorController) parseResultLine(key, value string) {
 		s.results.MessagesReceived = int64(intValue)
 	case "Partition Events":
 		s.results.PartitionEvents = intValue
+	case "Average Latency":
+		s.results.AverageLatencyMs = numValue
+	case "Byzantine Detected":
+		s.results.ByzantineDetected = intValue
 	}
 }
 

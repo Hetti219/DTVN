@@ -1,8 +1,6 @@
 package fixtures
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 )
 
@@ -14,9 +12,22 @@ type TestTicket struct {
 	Metadata map[string]string
 }
 
-// GenerateTicket generates a test ticket with a unique ID
+// SeedTicketsCount is the number of deterministic tickets created by
+// POST /api/v1/tickets/seed.
+const SeedTicketsCount = 500
+
+// GenerateTicket generates a test ticket with a unique ID.
+//
+// The ID must match one of the deterministic tickets created by
+// POST /api/v1/tickets/seed (TICKET-001 .. TICKET-500), otherwise the
+// validator correctly rejects it as "not issued".
+//
+// The prefix argument is retained for call-site compatibility but no longer
+// participates in the ID: every seeded ticket lives in the same namespace, so
+// callers that need disjoint batches MUST pass distinct indices. See
+// SeededTicketID.
 func GenerateTicket(prefix string, index int) *TestTicket {
-	ticketID := fmt.Sprintf("%s-%d-%s", prefix, index, generateRandomID())
+	ticketID := SeededTicketID(index)
 
 	return &TestTicket{
 		ID:      ticketID,
@@ -30,11 +41,25 @@ func GenerateTicket(prefix string, index int) *TestTicket {
 	}
 }
 
-// GenerateTickets generates multiple test tickets
+// SeededTicketID maps a 1-based index onto the deterministic seeded ticket
+// namespace TICKET-001 .. TICKET-500.
+//
+// Callers that validate several batches of tickets in one cluster MUST give
+// each batch a disjoint index range, otherwise the second batch collides with
+// tickets the first batch already validated and the validator correctly
+// rejects them as "already validated".
+func SeededTicketID(index int) string {
+	if index < 1 {
+		index = 1
+	}
+	return fmt.Sprintf("TICKET-%03d", ((index-1)%SeedTicketsCount)+1)
+}
+
+// GenerateTickets generates multiple test tickets with unique IDs.
 func GenerateTickets(prefix string, count int) []*TestTicket {
 	tickets := make([]*TestTicket, count)
 	for i := 0; i < count; i++ {
-		tickets[i] = GenerateTicket(prefix, i)
+		tickets[i] = GenerateTicket(prefix, i+1)
 	}
 	return tickets
 }
@@ -51,11 +76,4 @@ func GenerateDuplicateTicket(original *TestTicket) *TestTicket {
 			"event_id": original.EventID,
 		},
 	}
-}
-
-// generateRandomID generates a random hex string
-func generateRandomID() string {
-	bytes := make([]byte, 8)
-	rand.Read(bytes)
-	return hex.EncodeToString(bytes)
 }

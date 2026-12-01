@@ -29,6 +29,21 @@ import (
 // jsonKeyNodeID is the JSON field name carrying the reporting node's id.
 const jsonKeyNodeID = "node_id"
 
+// parseByzantineBehaviours splits the comma-separated test flag.
+func parseByzantineBehaviours(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+
+	behaviours := make([]string, 0, 3)
+	for _, behaviour := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(behaviour); trimmed != "" {
+			behaviours = append(behaviours, trimmed)
+		}
+	}
+	return behaviours
+}
+
 // protoToState maps protobuf State enum values to internal TicketState.
 var protoToState = map[pb.State]state.TicketState{
 	pb.State_ISSUED:    state.StateIssued,
@@ -75,6 +90,8 @@ type Config struct {
 	IsPrimary      bool
 	TotalNodes     int
 	APIKey         string
+	Byzantine      []string
+	Debug          bool
 }
 
 func main() {
@@ -88,6 +105,8 @@ func main() {
 	isPrimary := flag.Bool("primary", false, "Run as primary (leader) node")
 	totalNodes := flag.Int("total-nodes", 4, "Total number of validator nodes")
 	apiKey := flag.String("api-key", "", "API key for authentication (or set DTVN_API_KEY env var)")
+	byzantine := flag.String("byzantine", "", "Comma-separated Byzantine behaviours for testing (equivocate,invalid-digest,fork)")
+	debug := flag.Bool("debug", false, "Enable test-only debug API endpoints")
 	flag.Parse()
 
 	// Fall back to environment variable for API key
@@ -105,6 +124,8 @@ func main() {
 		IsPrimary:   *isPrimary,
 		TotalNodes:  *totalNodes,
 		APIKey:      *apiKey,
+		Byzantine:   parseByzantineBehaviours(*byzantine),
+		Debug:       *debug,
 	}
 
 	// Parse bootstrap peers (comma-separated)
@@ -268,6 +289,7 @@ func NewValidatorNode(cfg *Config) (*ValidatorNode, error) {
 		IsPrimary:   cfg.IsPrimary,
 		ViewTimeout: 15 * time.Second,
 		Identity:    identity,
+		Byzantine:   cfg.Byzantine,
 	}, p2pHost)
 	if err != nil {
 		if cerr := discovery.Close(); cerr != nil {
@@ -337,6 +359,7 @@ func NewValidatorNode(cfg *Config) (*ValidatorNode, error) {
 		Port:       cfg.APIPort,
 		EnableCORS: true,
 		APIKey:     cfg.APIKey,
+		Debug:      cfg.Debug,
 	}, node)
 	if err != nil {
 		if serr := node.Stop(); serr != nil {
@@ -1262,14 +1285,38 @@ func (n *ValidatorNode) GetAllTickets() ([]interface{}, error) {
 
 func (n *ValidatorNode) GetStats() map[string]interface{} {
 	return map[string]interface{}{
-		jsonKeyNodeID:   n.nodeID,
-		"peer_count":    n.p2pHost.GetPeerCount(),
-		"is_primary":    n.pbftNode.IsPrimary(),
-		"current_view":  n.pbftNode.GetView(),
-		"sequence":      n.pbftNode.GetSequence(),
-		"cache_size":    n.gossipEngine.GetCacheSize(),
-		"storage_stats": n.storage.GetStats(),
+		jsonKeyNodeID:       n.nodeID,
+		"peer_count":        n.p2pHost.GetPeerCount(),
+		"is_primary":        n.pbftNode.IsPrimary(),
+		"current_view":      n.pbftNode.GetView(),
+		"sequence":          n.pbftNode.GetSequence(),
+		"cache_size":        n.gossipEngine.GetCacheSize(),
+		"storage_stats":     n.storage.GetStats(),
+		"total_tickets":     len(n.stateMachine.GetAllTickets()),
+		"consensus_rounds":  n.pbftNode.GetConsensusRounds(),
+		"messages_sent":     n.p2pHost.GetMessagesSent(),
+		"messages_received": n.p2pHost.GetMessagesReceived(),
 	}
+}
+
+// BlockPeer blocks all connections to the given transport peer (test only).
+func (n *ValidatorNode) BlockPeer(peerID string) error {
+	id, err := peer.Decode(peerID)
+	if err != nil {
+		return fmt.Errorf("invalid peer ID %q: %w", peerID, err)
+	}
+	n.p2pHost.BlockPeer(id)
+	return nil
+}
+
+// UnblockPeer re-enables connections to the given transport peer (test only).
+func (n *ValidatorNode) UnblockPeer(peerID string) error {
+	id, err := peer.Decode(peerID)
+	if err != nil {
+		return fmt.Errorf("invalid peer ID %q: %w", peerID, err)
+	}
+	n.p2pHost.UnblockPeer(id)
+	return nil
 }
 
 func (n *ValidatorNode) GetPeers() ([]api.PeerInfo, error) {

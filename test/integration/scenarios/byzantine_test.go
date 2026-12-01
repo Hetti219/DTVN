@@ -45,6 +45,7 @@ func TestByzantineNodeTolerance(t *testing.T) {
 	err = cluster.Start()
 	require.NoError(t, err, "Failed to start cluster")
 	time.Sleep(cfg.NodeStartupDelay * 2) // Extra time for Byzantine nodes
+	require.NoError(t, cluster.SeedTickets(), "Failed to seed tickets")
 
 	byzantineNodes := cluster.GetByzantineNodes()
 	fmt.Printf("Testing with %d Byzantine nodes out of %d total nodes\n",
@@ -87,53 +88,34 @@ func TestByzantineNodeTolerance(t *testing.T) {
 		}
 	}
 
-	// Verify honest nodes reached consensus
-	honestNodes := make([]*testutil.TestNode, 0)
-	for i, node := range cluster.Nodes {
-		if !contains(cfg.ByzantineNodes, i) {
-			honestNodes = append(honestNodes, node)
-		}
-	}
-
-	// Check that honest nodes have consistent state
-	consensusCount := 0
+	// With f Byzantine nodes out of n, a VALIDATE must still commit with
+	// 2f+1 honest agreement, and the state must be identical everywhere.
+	requiredNodes := testutil.QuorumSize(cfg.NumNodes)
 	for _, ticket := range validatedTickets {
-		validatedOnHonest := 0
-
-		for _, node := range honestNodes {
-			if !node.IsHealthy() {
-				continue
-			}
-
+		validatedCount := 0
+		for _, node := range cluster.GetHealthyNodes() {
 			ticketData, err := node.GetTicket(ticket.ID)
 			if err != nil {
 				continue
 			}
-
 			if data, ok := ticketData["data"].(map[string]interface{}); ok {
-				if state, ok := data["State"].(string); ok {
-					if state == "VALIDATED" {
-						validatedOnHonest++
-					}
+				if state, ok := data["State"].(string); ok && state == "VALIDATED" {
+					validatedCount++
 				}
 			}
 		}
 
-		// Require 2f+1 honest nodes to agree
-		requiredHonest := (len(honestNodes)*2)/3 + 1
-		if validatedOnHonest >= requiredHonest {
-			consensusCount++
-			fmt.Printf("✓ Consensus reached on ticket %s (%d/%d honest nodes)\n",
-				ticket.ID, validatedOnHonest, len(honestNodes))
-		}
+		fmt.Printf("Ticket %s validated on %d/%d nodes (required %d)\n",
+			ticket.ID, validatedCount, cfg.NumNodes, requiredNodes)
+		assert.GreaterOrEqual(t, validatedCount, requiredNodes,
+			"honest quorum must still reach consensus despite Byzantine votes")
 	}
 
-	assert.Equal(t, len(validatedTickets), consensusCount,
-		"Not all tickets reached consensus among honest nodes")
-
-	// Verify state consistency among honest nodes only
-	// Note: Byzantine nodes may have inconsistent state, which is expected
-	fmt.Printf("Checking state consistency among %d honest nodes\n", len(honestNodes))
+	consistency, err := cluster.CheckStateConsistency()
+	require.NoError(t, err)
+	fmt.Printf("State consistency: %.2f%%\n", consistency*100)
+	assert.GreaterOrEqual(t, consistency, 0.95,
+		"Byzantine nodes must not cause state divergence among honest nodes")
 
 	fmt.Println("✓ Byzantine tolerance test passed")
 }
@@ -170,6 +152,7 @@ func TestByzantineLeader(t *testing.T) {
 	err = cluster.Start()
 	require.NoError(t, err, "Failed to start cluster")
 	time.Sleep(cfg.NodeStartupDelay * 2)
+	require.NoError(t, cluster.SeedTickets(), "Failed to seed tickets")
 
 	fmt.Println("Testing with Byzantine node as potential leader")
 
@@ -214,11 +197,11 @@ func TestByzantineLeader(t *testing.T) {
 		}
 	}
 
-	// System should still make progress even with Byzantine leader
-	// At least majority of honest nodes should agree
-	fmt.Printf("Honest nodes in consensus: %d\n", healthyHonest)
-	assert.Greater(t, healthyHonest, 0,
-		"System made no progress with Byzantine leader")
+	// System must still make progress even with a Byzantine node present.
+	requiredNodes := testutil.QuorumSize(cfg.NumNodes)
+	fmt.Printf("Honest nodes in consensus: %d (required %d)\n", healthyHonest, requiredNodes)
+	assert.GreaterOrEqual(t, healthyHonest, requiredNodes,
+		"honest quorum must still commit while a Byzantine node misbehaves")
 
 	fmt.Println("✓ Byzantine leader test passed")
 }

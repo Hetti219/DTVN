@@ -76,7 +76,7 @@ func TestPeerDiscovery(t *testing.T) {
 			// Get peer count (approximate via status check)
 			status, err := n.GetStats()
 			if err == nil {
-				if connCount, ok := status["connected_peers"].(float64); ok {
+				if connCount, ok := status["peer_count"].(float64); ok {
 					peerCounts[i] = int(connCount)
 					fmt.Printf("  Node %d: healthy, %d peers\n", i, int(connCount))
 				} else {
@@ -242,7 +242,7 @@ func TestMultiHopDHTDiscovery(t *testing.T) {
 
 			status, err := n.GetStats()
 			if err == nil {
-				if connCount, ok := status["connected_peers"].(float64); ok {
+				if connCount, ok := status["peer_count"].(float64); ok {
 					totalPeers += int(connCount)
 				}
 			}
