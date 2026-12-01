@@ -29,17 +29,17 @@ The system tolerates up to `f` Byzantine (malicious) nodes where `f = (n-1)/3` a
 
 - **Fully decentralized** -- no central server, all nodes are equal peers
 - **PBFT consensus** -- three-phase commit (Pre-Prepare, Prepare, Commit) for ticket state agreement
-- **Gossip protocol** -- epidemic broadcast with anti-entropy for message dissemination and state reconciliation
+- **Gossip protocol** -- epidemic broadcast with Bloom-filter deduplication for message dissemination; state reconciliation is handled separately by the 5-second state-sync protocol
 - **libp2p networking** -- TCP transport, Kademlia DHT peer discovery, Noise/TLS encryption, NAT traversal
 - **Vector clocks** -- causality tracking and conflict resolution for concurrent ticket updates
 - **BoltDB persistence** -- embedded key-value storage with atomic transactions; state survives node restarts
-- **State replication** -- reliable post-consensus broadcast to all peers, plus periodic anti-entropy sync
+- **State replication** -- best-effort post-consensus broadcast to all peers (5-second timeout); periodic state sync repairs missed updates
 - **Web dashboard** -- supervisor UI for managing nodes, viewing network topology, and monitoring metrics
 - **Network simulator** -- test Byzantine behavior, network partitions, and consensus performance
 - **REST API + WebSocket** -- per-node HTTP API with real-time event streaming
 - **API key authentication** -- optional constant-time-comparison API key auth via header or Bearer token
 - **WebSocket origin checking** -- prevents cross-site WebSocket hijacking; configurable allowed origins
-- **Deterministic peer IDs** -- same node ID always produces the same cryptographic identity for stable bootstrap addresses
+- **Deterministic peer IDs** -- same node ID always produces the same cryptographic identity for stable bootstrap addresses; the default `DTVN_KEY_SEED` is a public development salt and must be overridden in production
 
 ## Architecture
 
@@ -51,7 +51,7 @@ Layer 6: API             REST endpoints + WebSocket (per-node)
 Layer 5: Validator Node  The glue -- wires all layers, implements ValidatorInterface
 Layer 4: State Machine   Ticket lifecycle + vector clocks for causality
 Layer 3: Consensus       PBFT (3-phase commit, view changes, callbacks)
-Layer 2: Gossip          Epidemic broadcast, anti-entropy, Bloom filter deduplication
+Layer 2: Gossip          Epidemic broadcast, Bloom filter deduplication (reconciliation via state sync)
 Layer 1: P2P Network     libp2p host, Kademlia DHT discovery, message routing
 Layer 0: Storage         BoltDB persistence (tickets, consensus log, checkpoints)
 ```
@@ -73,7 +73,7 @@ ISSUED ----> VALIDATED ----> CONSUMED
 | **CONSUMED**  | Ticket used at the event gate                          |
 | **DISPUTED**  | Ticket flagged for review (possible fraud)             |
 
-State transitions are enforced inline within the state machine. Validation requires PBFT consensus (2f+1 agreement).
+State transitions are enforced inline within the state machine. Validation, consumption and disputes all go through PBFT consensus (2f+1 agreement).
 
 ### Message Flow
 
@@ -84,13 +84,13 @@ State transitions are enforced inline within the state machine. Validation requi
    - **Prepare** (replicas validate and vote; wait for 2f+1)
    - **Commit** (nodes confirm; wait for 2f+1)
    - **Execute** (all nodes apply the state change locally)
-4. **State Replicator** broadcasts committed state directly to all peers (reliable delivery)
-5. **Anti-entropy** (every 5s) ensures eventual consistency for any missed updates
-6. Non-primary nodes poll their local state until the validated ticket appears, then return success to the client
+4. **State Replicator** broadcasts committed state directly to all peers (best-effort, 5-second timeout)
+5. **State sync** (`STATE_SYNC_REQUEST`/`STATE_SYNC_RESPONSE`, every 5s) repairs any missed updates
+6. Non-primary nodes wait for the committed state to replicate back, then return success to the client
 
 ### Protobuf Message Types
 
-All network communication uses Protocol Buffers. The `ValidatorMessage` wrapper carries one of 10 message types:
+All network communication uses Protocol Buffers. The `ValidatorMessage` wrapper carries one of 12 message types:
 
 | Type                      | Purpose                      |
 | ------------------------- | ---------------------------- |
@@ -102,12 +102,14 @@ All network communication uses Protocol Buffers. The `ValidatorMessage` wrapper 
 | `STATE_UPDATE` (5)        | Gossip state propagation     |
 | `HEARTBEAT` (6)           | Keep-alive                   |
 | `CLIENT_REQUEST` (7)      | Forwarded validation request |
-| `STATE_SYNC_REQUEST` (8)  | Anti-entropy request         |
-| `STATE_SYNC_RESPONSE` (9) | Anti-entropy response        |
+| `STATE_SYNC_REQUEST` (8)  | State-sync request           |
+| `STATE_SYNC_RESPONSE` (9) | State-sync response          |
+| `NEW_VIEW` (10)           | New-view announcement        |
+| `GOSSIP` (11)             | Gossip-layer payload         |
 
 ## Prerequisites
 
-- **Go 1.25+**
+- **Go 1.26.0+**
 - **Make** (for build automation)
 - **protoc** (optional, only needed if modifying `.proto` files)
 
@@ -250,7 +252,7 @@ On startup, each validator node:
 4. Waits up to 15 seconds for expected peers to connect (logging progress)
 5. Starts the gossip engine, PBFT consensus, and API server
 6. Immediately requests state synchronization from a random peer
-7. Begins periodic anti-entropy sync every 5 seconds
+7. Begins periodic state sync (`STATE_SYNC_REQUEST`/`STATE_SYNC_RESPONSE`) every 5 seconds
 
 ## Network Simulator
 
@@ -324,6 +326,7 @@ Each validator node exposes a REST API. When using the supervisor, these endpoin
 | `GET`  | `/api/v1/node/crypto`     | Cryptographic identity (peer ID, public key, algorithms)  |
 | `GET`  | `/api/v1/storage/entries` | Storage statistics (ticket counts by state, DB stats)     |
 | `GET`  | `/health`                 | Health check                                              |
+| `GET`  | `/metrics`                | Prometheus metrics (consensus, gossip, network, tickets)  |
 
 ### Supervisor-Only Endpoints
 
@@ -457,11 +460,12 @@ quorum = 2f + 1          Votes required for agreement
 ### PBFT Details
 
 - **Primary election**: `primary = view % totalNodes` (deterministic, all nodes compute the same result)
-- **View changes**: Triggered on 15-second timeout if consensus stalls while in a non-idle state
-- **Quorum checks**: Primary verifies `activeNodes >= 2f+1` before proposing
+- **Vote authentication**: every consensus message is signed with a per-node Ed25519 key persisted in `<data-dir>/consensus_key.json`. The key is generated randomly and is never derived from `DTVN_KEY_SEED`. The router verifies the signature and binds the vote to the authenticated transport peer that delivered it.
+- **View changes**: Triggered on a 15-second timeout when consensus stalls in a non-idle state. Nodes vote for the next view and transition only after 2f+1 matching votes; the elected primary announces the new view with a `NEW_VIEW` message.
+- **Quorum checks**: Votes count only when their digest matches the proposal; 2f+1 matching votes are required in both PREPARE and COMMIT. The primary also verifies `activeNodes >= 2f+1` before proposing.
 - **Message reordering**: PREPAREs and COMMITs that arrive before PRE-PREPARE are stored and processed when the PRE-PREPARE arrives
 - **Synchronous API responses**: Primary registers a callback per request and waits up to 20 seconds for consensus to complete
-- **State replication**: After consensus commits, the StateReplicator broadcasts the committed state directly to all peers (guaranteed delivery, not probabilistic gossip)
+- **State replication**: After consensus commits, the StateReplicator broadcasts the committed state directly to all peers. Delivery is best-effort with a 5-second timeout; missed updates are repaired by state sync.
 
 ## Testing
 
@@ -480,27 +484,27 @@ make test-integration-single TEST=TestSingleTicketValidation
 
 ### Test Suite
 
-**Unit tests** (9 files):
+**Unit tests** cover:
 
-- `pkg/consensus/pbft_test.go` -- PBFT 3-phase commit, quorum, view changes
-- `pkg/gossip/cache_test.go` -- LRU cache and Bloom filter
-- `pkg/gossip/engine_test.go` -- Gossip dissemination and anti-entropy
-- `pkg/network/host_test.go` -- P2P host, message sending, peer management
-- `pkg/network/router_test.go` -- Message routing by type
-- `pkg/state/machine_test.go` -- State transitions, conflict resolution
-- `pkg/state/vectorclock_test.go` -- Vector clock ordering and merge
-- `pkg/storage/store_test.go` -- BoltDB CRUD operations
-- `pkg/api/server_test.go` -- API handlers and middleware
+- `internal/crypto` -- per-node identity persistence, signing and verification
+- `pkg/consensus` -- PBFT 3-phase commit, digest-aware quorum, signed envelopes, view changes, Byzantine vote injection
+- `pkg/gossip` -- LRU cache, Bloom filter sizing/rebuild, gossip envelope dissemination and receive path
+- `pkg/network` -- P2P host, connection gating, message sending, routing by type
+- `pkg/state` -- State transitions, transition guards, merge/restore, vector clocks
+- `pkg/storage` -- BoltDB CRUD operations
+- `pkg/api` -- API handlers, middleware, CORS gating, WebSocket origin policy
+- `pkg/supervisor` -- simulator output parsing, WebSocket origin policy
+- `cmd/validator` -- consensus identity wiring, state sync and gossip handlers
 
-**Integration tests** (7 scenarios in `test/integration/scenarios/`):
+**Integration tests** (13 scenarios in `test/integration/scenarios/`):
 
 - Single ticket validation
-- Double validation prevention
-- Concurrent validation
-- State synchronization across nodes
-- Peer discovery
-- Byzantine fault tolerance
-- Network partition recovery
+- Double validation prevention and simultaneous double validation
+- Concurrent validation (eventual consistency)
+- State synchronization and `STATE_SYNC` protocol convergence
+- Peer discovery, bootstrap failure, multi-hop DHT discovery
+- Byzantine fault tolerance and Byzantine leader
+- Network partition recovery and split-brain recovery
 
 ### Integration Test Options
 
@@ -516,22 +520,25 @@ make test-integration-single TEST=TestSingleTicketValidation
 
 ### Continuous Integration
 
-Every push and pull request to `main` triggers the CI pipeline (`.github/workflows/go-ci.yml`):
+Every push and pull request to `main` triggers the CI pipeline (`.github/workflows/go-ci.yml`), which runs eight jobs plus a required `ci-success` gate:
 
-1. Checkout code
-2. Set up Go 1.25.5
-3. Download dependencies
-4. Build all binaries (`make build`)
-5. Run all tests (`make test`)
+1. **Lint** -- `golangci-lint`
+2. **Format Check** -- `gofmt` and `go mod tidy` verification
+3. **Security Scan** -- gosec
+4. **Vulnerability Check** -- `govulncheck`
+5. **Build & Unit Tests** -- builds all three binaries and runs the short test suite
+6. **Test Coverage** -- race-enabled tests with a coverage report
+7. **Build Matrix** -- native builds on Ubuntu and macOS
+8. **Integration Tests** -- full scenario suite on pushes to `main` (or PRs labeled `run-integration`)
 
 ### Releases
 
 Pushing a version tag (`v*`) triggers the release pipeline (`.github/workflows/release.yml`):
 
-- Builds binaries via GoReleaser for multiple platforms
+- Builds the validator, simulator and supervisor via GoReleaser for Linux and macOS (amd64/arm64)
 - Signs artifacts with Cosign
 - Generates SBOMs with Syft
-- Creates a GitHub Release with auto-generated changelog via git-cliff
+- Creates a GitHub Release with the changelog generated by GoReleaser
 
 ## Project Structure
 
@@ -543,7 +550,7 @@ Pushing a version tag (`v*`) triggers the release pipeline (`.github/workflows/r
 │   └── supervisor/           # Web dashboard entry point
 ├── pkg/
 │   ├── api/                  # REST API + WebSocket (server.go, peers.go, static.go)
-│   ├── consensus/            # PBFT implementation (pbft.go, messages.go, quorum.go)
+│   ├── consensus/            # PBFT implementation (pbft.go, messages.go)
 │   ├── gossip/               # Gossip protocol (engine.go, cache.go)
 │   ├── network/              # libp2p host, DHT discovery, message routing
 │   ├── state/                # Ticket state machine + vector clocks
@@ -552,9 +559,9 @@ Pushing a version tag (`v*`) triggers the release pipeline (`.github/workflows/r
 ├── internal/
 │   ├── crypto/               # Ed25519 key generation, signing, verification
 │   ├── types/                # Shared types (NodeInfo, error types, metrics structs)
-│   └── metrics/              # Prometheus metric definitions
+│   └── metrics/              # Prometheus metrics (exposed at /metrics)
 ├── proto/
-│   ├── messages.proto        # Protocol Buffer definitions (17 message types)
+│   ├── messages.proto        # Protocol Buffer definitions (15 messages, 12 envelope types)
 │   └── messages.pb.go        # Generated Go code
 ├── web/
 │   └── static/               # Frontend SPA
@@ -563,10 +570,9 @@ Pushing a version tag (`v*`) triggers the release pipeline (`.github/workflows/r
 │       └── js/               # Modules (app, api, websocket, dashboard, metrics,
 │                             #          network-viz, nodes, tickets, simulator)
 ├── test/
-│   └── integration/          # Integration test scenarios, runner, fixtures
+│   └── integration/          # Integration test scenarios, fixtures and cluster harness
 ├── config/                   # Configuration templates (validator.yaml, prometheus.yml)
 ├── scripts/                  # Build and test scripts
-├── docs/                     # Detailed code explanations by layer
 ├── .github/                  # CI/CD workflows, PR template, dependabot
 ├── Makefile                  # Build automation (make help for all targets)
 ├── .goreleaser.yaml          # Release configuration
@@ -577,20 +583,23 @@ Pushing a version tag (`v*`) triggers the release pipeline (`.github/workflows/r
 
 | Metric              | Count            |
 | ------------------- | ---------------- |
-| Go source files     | 30               |
-| Go source lines     | ~12,800          |
-| Go test lines       | ~8,300           |
-| Functions + methods | 585              |
-| Structs             | 102              |
-| Interfaces          | 4                |
-| JS files            | 9 (~2,950 lines) |
-| Protobuf messages   | 18 types         |
+| Go source files     | 29               |
+| Go source lines     | ~12,510          |
+| Go test lines       | ~10,010          |
+| Functions + methods | 637              |
+| Structs             | 76               |
+| Interfaces          | 5                |
+| JS files            | 9 (~2,970 lines) |
+| Protobuf messages   | 15               |
 
 ## Performance
 
-### Benchmarks (7-node network)
+### Illustrative Targets (not benchmarked)
 
-| Metric            | Value                       |
+> No benchmark harness exists in this repository. The numbers below are design
+> targets from the original architecture notes, not measured results.
+
+| Metric            | Target                      |
 | ----------------- | --------------------------- |
 | Consensus latency | ~150ms (3 PBFT round-trips) |
 | Throughput        | ~100 tickets/second         |
@@ -630,7 +639,7 @@ Pushing a version tag (`v*`) triggers the release pipeline (`.github/workflows/r
 
 ### Stale state across nodes
 
-- Anti-entropy runs every 5 seconds -- wait for sync
+- State sync (`STATE_SYNC_REQUEST`/`STATE_SYNC_RESPONSE`) runs every 5 seconds -- wait for sync
 - State replication broadcasts directly after consensus for fast propagation
 - Use `curl http://localhost:8081/api/v1/stats` to compare sequence numbers across nodes
 - On startup, each node immediately requests state sync from a random peer
@@ -639,7 +648,8 @@ Pushing a version tag (`v*`) triggers the release pipeline (`.github/workflows/r
 
 - Peer IDs are derived from `SHA-256(DTVN_KEY_SEED + nodeID)`
 - Default seed is `"dtvn-validator-key-v1"` (development only)
-- Set `DTVN_KEY_SEED` to a secret value in production
+- Set `DTVN_KEY_SEED` to a secret value in production: with the default, anyone can derive any node's libp2p transport identity
+- Consensus signing keys are independent random keys stored per node in `consensus_key.json`; they are not derivable from the shared seed
 - If you change node ID generation, update bootstrap addresses in the Makefile
 
 ## Makefile Targets
