@@ -141,7 +141,13 @@ func (n *TestNode) Start(validatorBinary string) error {
 		args = append(args, "-bootstrap", n.BootstrapAddr)
 	}
 
-	// Note: Byzantine mode is simulated at test level, not by validator flag
+	// The harness needs the test-only debug endpoints for in-process
+	// partitioning.
+	args = append(args, "-debug")
+
+	if n.IsByzantine {
+		args = append(args, "-byzantine", "equivocate,invalid-digest")
+	}
 
 	// Create command
 	n.cmd = exec.CommandContext(n.ctx, validatorBinary, args...) // #nosec G204 -- validatorBinary is a trusted path from test configuration, not user input
@@ -251,6 +257,54 @@ func (n *TestNode) IsStarted() bool {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	return n.started
+}
+
+// SeedTickets seeds the deterministic test ticket set on this node.
+func (n *TestNode) SeedTickets() error {
+	url := fmt.Sprintf("http://localhost:%d/api/v1/tickets/seed", n.APIPort)
+
+	resp, err := n.httpClient.Post(url, "application/json", nil)
+	if err != nil {
+		return fmt.Errorf("failed to send seed request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("seed failed with status %d: %s", resp.StatusCode, string(body))
+	}
+	return nil
+}
+
+// BlockPeer blocks all connections to the given transport peer (test only).
+func (n *TestNode) BlockPeer(peerID string) error {
+	return n.debugPeerAction("block", peerID)
+}
+
+// UnblockPeer re-enables connections to the given transport peer (test only).
+func (n *TestNode) UnblockPeer(peerID string) error {
+	return n.debugPeerAction("unblock", peerID)
+}
+
+func (n *TestNode) debugPeerAction(action, peerID string) error {
+	url := fmt.Sprintf("http://localhost:%d/api/v1/debug/%s-peer", n.APIPort, action)
+
+	body, err := json.Marshal(map[string]string{"peer_id": peerID})
+	if err != nil {
+		return fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	resp, err := n.httpClient.Post(url, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("failed to send %s request: %w", action, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("%s failed with status %d: %s", action, resp.StatusCode, string(body))
+	}
+	return nil
 }
 
 // ValidateTicket validates a ticket via the API
