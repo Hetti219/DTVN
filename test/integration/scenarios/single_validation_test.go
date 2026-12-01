@@ -60,6 +60,9 @@ func TestSingleTicketValidation(t *testing.T) {
 	fmt.Println("Waiting for peer connections to stabilize...")
 	time.Sleep(3 * time.Second)
 
+	// Tickets must be issued before they can be validated.
+	require.NoError(t, cluster.SeedTickets(), "Failed to seed tickets")
+
 	// Generate a test ticket
 	ticket := fixtures.GenerateTicket(cfg.TicketPrefix, 1)
 	fmt.Printf("Testing validation of ticket: %s\n", ticket.ID)
@@ -107,7 +110,7 @@ func TestSingleTicketValidation(t *testing.T) {
 	}
 
 	// Assert: At least 2f+1 nodes have validated the ticket
-	requiredNodes := (cfg.NumNodes*2)/3 + 1
+	requiredNodes := testutil.QuorumSize(cfg.NumNodes)
 	assert.GreaterOrEqual(t, validatedCount, requiredNodes,
 		"Insufficient nodes validated the ticket")
 

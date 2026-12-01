@@ -274,45 +274,6 @@ func TestCacheGet(t *testing.T) {
 	})
 }
 
-// TestGetDigests tests digest retrieval
-func TestGetDigests(t *testing.T) {
-	t.Run("GetDigestsFromEmptyCache", func(t *testing.T) {
-		cache := NewMessageCache(100)
-
-		digests := cache.GetDigests()
-		assert.Empty(t, digests)
-	})
-
-	t.Run("GetDigestsFromPopulatedCache", func(t *testing.T) {
-		cache := NewMessageCache(100)
-
-		// Add messages
-		msgIDs := []string{"msg-1", "msg-2", "msg-3"}
-		for _, id := range msgIDs {
-			msg := &Message{
-				ID:        id,
-				Payload:   []byte("test"),
-				TTL:       10,
-				Timestamp: time.Now().Unix(),
-			}
-			cache.Add(msg)
-		}
-
-		digests := cache.GetDigests()
-		assert.Len(t, digests, 3)
-
-		// Verify all IDs are present
-		digestMap := make(map[string]bool)
-		for _, d := range digests {
-			digestMap[d] = true
-		}
-
-		for _, id := range msgIDs {
-			assert.True(t, digestMap[id])
-		}
-	})
-}
-
 // TestCacheClear tests cache clearing
 func TestCacheClear(t *testing.T) {
 	t.Run("ClearPopulatedCache", func(t *testing.T) {

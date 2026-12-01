@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/Hetti219/DTVN/internal/crypto"
+	"github.com/Hetti219/DTVN/internal/metrics"
+	"github.com/Hetti219/DTVN/internal/types"
 	pb "github.com/Hetti219/DTVN/proto"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -57,6 +59,7 @@ type PBFTNode struct {
 	checkpoints          map[int64]*Checkpoint
 	checkpointVotes      map[int64]map[string]*Checkpoint
 	lastStableCheckpoint int64
+	consensusRounds      int64
 	viewChangeLog        map[int64]map[string]*ViewChangeMsg
 	peerByNodeID         map[string]peer.ID
 	knownNodeIDs         map[string]struct{}
@@ -82,6 +85,9 @@ type PBFTNode struct {
 
 	// identity signs every outbound consensus message
 	identity *crypto.Identity
+
+	// byzantine lists test-only misbehaviours to inject when producing votes.
+	byzantine map[string]struct{}
 
 	// State replicator - called after consensus commits to ensure reliable state propagation
 	// This provides reliable delivery beyond probabilistic gossip
@@ -228,6 +234,9 @@ type Config struct {
 	// messages are signed with it. If nil, an ephemeral identity is
 	// generated (used by tests; production passes the persisted identity).
 	Identity *crypto.Identity
+	// Byzantine lists test-only misbehaviours to inject when this node
+	// produces votes: "equivocate", "invalid-digest" and "fork".
+	Byzantine []string
 }
 
 // NewPBFTNode creates a new PBFT node
@@ -282,7 +291,12 @@ func NewPBFTNode(ctx context.Context, cfg *Config, broadcaster MessageBroadcaste
 		peerByNodeID:     make(map[string]peer.ID),
 		knownNodeIDs:     make(map[string]struct{}, cfg.TotalNodes),
 		identity:         identity,
+		byzantine:        make(map[string]struct{}, len(cfg.Byzantine)),
 		stateProvider:    func() ([]byte, error) { return nil, nil },
+	}
+
+	for _, behaviour := range cfg.Byzantine {
+		node.byzantine[behaviour] = struct{}{}
 	}
 
 	// The cluster roster is fixed: primary selection already assumes node IDs
@@ -371,8 +385,9 @@ func (n *PBFTNode) ProposeRequest(req *Request) error {
 		// Multi-node setup: check if we have enough peers
 		if activeNodes < requiredQuorum {
 			n.mu.Unlock()
-			return fmt.Errorf("insufficient peers for consensus: have %d nodes (including self), need %d for quorum (connected peers: %d, expected: %d)",
-				activeNodes, requiredQuorum, currentPeerCount, n.totalNodes-1)
+			return fmt.Errorf("insufficient peers for consensus: have %d nodes (including self), need %d for quorum (connected peers: %d, expected: %d): %w",
+				activeNodes, requiredQuorum, currentPeerCount, n.totalNodes-1,
+				&types.ErrInsufficientQuorum{Required: requiredQuorum, Actual: activeNodes})
 		}
 
 		// Warn if we don't have all expected peers
@@ -447,13 +462,15 @@ func (n *PBFTNode) handlePrePrepare(msg *PrePrepareMsg) error {
 
 	// Validate view
 	if msg.View != n.view {
-		return fmt.Errorf("view mismatch: expected %d, got %d", n.view, msg.View)
+		return fmt.Errorf("view mismatch: expected %d, got %d: %w", n.view, msg.View,
+			&types.ErrConsensusFailure{Sequence: msg.Sequence, Reason: "pre-prepare view mismatch"})
 	}
 
 	// Validate digest
 	digest := n.computeDigest(msg.Request)
 	if digest != msg.Digest {
-		return fmt.Errorf("digest mismatch")
+		return fmt.Errorf("digest mismatch: %w",
+			&types.ErrConsensusFailure{Sequence: msg.Sequence, Reason: "pre-prepare digest mismatch"})
 	}
 
 	// Only the elected primary for this view may propose. The SenderID comes
@@ -481,11 +498,16 @@ func (n *PBFTNode) handlePrePrepare(msg *PrePrepareMsg) error {
 
 	fmt.Printf("PBFT: Node %s moving to PREPARE phase for seq %d\n", n.nodeID, msg.Sequence)
 
-	// Send PREPARE message
+	// Send PREPARE message. A test-only Byzantine node may replace its vote
+	// with a digest nobody proposed.
+	prepareDigest := msg.Digest
+	if n.hasBehaviour("invalid-digest") {
+		prepareDigest = byzantineDigest("prepare", msg.Sequence)
+	}
 	prepare := &PrepareMsg{
 		View:     msg.View,
 		Sequence: msg.Sequence,
-		Digest:   msg.Digest,
+		Digest:   prepareDigest,
 		NodeID:   n.nodeID,
 	}
 
@@ -515,6 +537,11 @@ func (n *PBFTNode) handlePrePrepare(msg *PrePrepareMsg) error {
 			fmt.Printf("Failed to broadcast PREPARE: %v\n", err)
 		}
 	}()
+
+	// Equivocation: also vote for a second, conflicting digest.
+	if n.hasBehaviour("equivocate") {
+		n.broadcastByzantinePrepare(msg.View, msg.Sequence, byzantineDigest("equivocate-prepare", msg.Sequence))
+	}
 
 	// Check if we already have prepare quorum (important for single-node case
 	// and for catching PREPAREs that arrived before this PRE-PREPARE)
@@ -581,7 +608,8 @@ func (n *PBFTNode) HandlePrepare(msg *PrepareMsg) error {
 
 	// Validate view
 	if msg.View != n.view {
-		return fmt.Errorf("view mismatch")
+		return fmt.Errorf("view mismatch: %w",
+			&types.ErrConsensusFailure{Sequence: msg.Sequence, Reason: "prepare view mismatch"})
 	}
 
 	// The vote only counts when it arrives via the peer bound to the voter.
@@ -628,7 +656,8 @@ func (n *PBFTNode) HandleCommit(msg *CommitMsg) error {
 
 	// Validate view
 	if msg.View != n.view {
-		return fmt.Errorf("view mismatch")
+		return fmt.Errorf("view mismatch: %w",
+			&types.ErrConsensusFailure{Sequence: msg.Sequence, Reason: "commit view mismatch"})
 	}
 
 	// The vote only counts when it arrives via the peer bound to the voter.
@@ -709,11 +738,16 @@ func (n *PBFTNode) moveToCommitPhase(sequence int64, digest string) error {
 
 	fmt.Printf("PBFT: Node %s moving to COMMIT phase for seq %d\n", n.nodeID, sequence)
 
-	// Send COMMIT message
+	// Send COMMIT message. A test-only Byzantine node may commit a digest
+	// nobody prepared (invalid-digest) or a conflicting value (fork).
+	commitDigest := digest
+	if n.hasBehaviour("invalid-digest") || n.hasBehaviour("fork") {
+		commitDigest = byzantineDigest("commit", sequence)
+	}
 	commit := &CommitMsg{
 		View:     n.view,
 		Sequence: sequence,
-		Digest:   digest,
+		Digest:   commitDigest,
 		NodeID:   n.nodeID,
 	}
 
@@ -744,6 +778,11 @@ func (n *PBFTNode) moveToCommitPhase(sequence int64, digest string) error {
 		}
 	}()
 
+	// Equivocation: also commit a conflicting digest.
+	if n.hasBehaviour("equivocate") {
+		n.broadcastByzantineCommit(n.view, sequence, byzantineDigest("equivocate-commit", sequence))
+	}
+
 	// Check if we already have quorum (important for single-node case)
 	if n.checkCommitQuorum(sequence, digest) {
 		return n.executeRequest(sequence)
@@ -754,10 +793,13 @@ func (n *PBFTNode) moveToCommitPhase(sequence int64, digest string) error {
 
 // executeRequest executes a request after consensus is reached
 func (n *PBFTNode) executeRequest(sequence int64) error {
+	metrics.ConsensusRoundsTotal.Inc()
+
 	req, exists := n.requestLog[sequence]
 	if !exists {
-		err := fmt.Errorf("request not found for sequence %d", sequence)
-		return err
+		metrics.ConsensusFailureTotal.Inc()
+		return fmt.Errorf("request not found for sequence %d: %w", sequence,
+			&types.ErrConsensusFailure{Sequence: sequence, Reason: "request missing from log"})
 	}
 
 	fmt.Printf("PBFT: ✅ Consensus reached for seq %d, executing request for ticket %s\n", sequence, req.TicketID)
@@ -776,11 +818,14 @@ func (n *PBFTNode) executeRequest(sequence int64) error {
 
 	// Invoke callback for this request (notifies waiting API call)
 	if handlerErr != nil {
+		metrics.ConsensusFailureTotal.Inc()
 		n.invokeCallback(req.RequestID, false, handlerErr)
 		return handlerErr
 	}
 
 	fmt.Printf("PBFT: ✅ Request executed successfully for ticket %s\n", req.TicketID)
+	metrics.ConsensusSuccessTotal.Inc()
+	n.consensusRounds++
 
 	// Call state replicator to ensure reliable state propagation to all peers
 	if n.stateReplicator != nil {
@@ -1084,6 +1129,64 @@ func (n *PBFTNode) broadcastNewView(view int64, cert []byte) {
 	}()
 }
 
+// hasBehaviour reports whether a test-only Byzantine misbehaviour is enabled.
+func (n *PBFTNode) hasBehaviour(name string) bool {
+	_, ok := n.byzantine[name]
+	return ok
+}
+
+// byzantineDigest returns a deterministic bogus digest for a phase/sequence.
+func byzantineDigest(phase string, sequence int64) string {
+	return fmt.Sprintf("byzantine-%s-%d", phase, sequence)
+}
+
+// broadcastByzantinePrepare emits an extra conflicting PREPARE vote.
+func (n *PBFTNode) broadcastByzantinePrepare(view, sequence int64, digest string) {
+	payload, err := SerializePrepare(&PrepareMsg{
+		View:     view,
+		Sequence: sequence,
+		Digest:   digest,
+		NodeID:   n.nodeID,
+	})
+	if err != nil {
+		fmt.Printf("Failed to serialize Byzantine PREPARE: %v\n", err)
+		return
+	}
+	n.broadcastSigned(pb.ValidatorMessage_PREPARE, payload, "Byzantine PREPARE")
+}
+
+// broadcastByzantineCommit emits an extra conflicting COMMIT vote.
+func (n *PBFTNode) broadcastByzantineCommit(view, sequence int64, digest string) {
+	payload, err := SerializeCommit(&CommitMsg{
+		View:     view,
+		Sequence: sequence,
+		Digest:   digest,
+		NodeID:   n.nodeID,
+	})
+	if err != nil {
+		fmt.Printf("Failed to serialize Byzantine COMMIT: %v\n", err)
+		return
+	}
+	n.broadcastSigned(pb.ValidatorMessage_COMMIT, payload, "Byzantine COMMIT")
+}
+
+// broadcastSigned signs and broadcasts an already-serialized vote.
+func (n *PBFTNode) broadcastSigned(msgType pb.ValidatorMessage_Type, payload []byte, what string) {
+	data, err := SignMessage(n.identity, msgType, payload, time.Now().UnixNano())
+	if err != nil {
+		fmt.Printf("Failed to wrap %s: %v\n", what, err)
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(n.ctx, broadcastTimeout)
+		defer cancel()
+		if err := n.broadcaster.Broadcast(ctx, data); err != nil {
+			fmt.Printf("Failed to broadcast %s: %v\n", what, err)
+		}
+	}()
+}
+
 // HandleViewChange handles incoming VIEW_CHANGE messages from other nodes.
 // When 2f+1 nodes agree on a new view, this node transitions to that view.
 func (n *PBFTNode) HandleViewChange(msg *ViewChangeMsg) error {
@@ -1318,6 +1421,13 @@ func (n *PBFTNode) GetSequence() int64 {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	return n.sequence
+}
+
+// GetConsensusRounds returns the number of requests this node has committed.
+func (n *PBFTNode) GetConsensusRounds() int64 {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.consensusRounds
 }
 
 // IsPrimary returns whether this node is the primary

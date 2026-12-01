@@ -23,7 +23,7 @@ Thank you for your interest in contributing to DTVN! This document provides guid
 
 ### Prerequisites
 
-- **Go 1.25.5 or later**
+- **Go 1.26.0 or later**
 - **Make**
 - **Git**
 - **golangci-lint** (optional, for local linting)

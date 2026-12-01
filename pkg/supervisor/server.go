@@ -90,7 +90,9 @@ func NewServer(cfg *ServerConfig) *Server {
 		wsUpgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 4096, // Larger write buffer for broadcast bursts
-			CheckOrigin:     checkSupervisorWSOrigin,
+			CheckOrigin: func(r *http.Request) bool {
+				return checkSupervisorWSOrigin(r, cfg.Address)
+			},
 		},
 	}
 
@@ -736,10 +738,11 @@ func (s *Server) broadcastWSMessage(msg map[string]interface{}) {
 }
 
 // checkSupervisorWSOrigin validates WebSocket connection origins to prevent cross-site
-// WebSocket hijacking. Allows same-origin, localhost, and origins listed in
-// the DTVN_WS_ORIGINS environment variable (comma-separated).
+// WebSocket hijacking. Allows same-origin, loopback origins (only when the
+// supervisor itself is bound to loopback), and origins listed in the
+// DTVN_WS_ORIGINS environment variable (comma-separated).
 // Requests without an Origin header (non-browser clients) are always allowed.
-func checkSupervisorWSOrigin(r *http.Request) bool {
+func checkSupervisorWSOrigin(r *http.Request, bindHost string) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true // Non-browser clients (curl, websocat) don't send Origin
@@ -755,9 +758,10 @@ func checkSupervisorWSOrigin(r *http.Request) bool {
 		return true
 	}
 
-	// Allow localhost origins for development
-	originHost := u.Hostname()
-	if originHost == "localhost" || originHost == "127.0.0.1" || originHost == "::1" {
+	// Loopback origins are only allowed when the supervisor is itself bound to
+	// loopback; otherwise a page on localhost could hijack a remotely exposed
+	// dashboard's WebSocket.
+	if isLoopbackHost(bindHost) && isLoopbackHost(u.Hostname()) {
 		return true
 	}
 
@@ -772,6 +776,21 @@ func checkSupervisorWSOrigin(r *http.Request) bool {
 	}
 
 	return false
+}
+
+// isLoopbackHost reports whether host names the local machine.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// StartCluster starts a cluster of nodeCount validator nodes. It backs the
+// supervisor's -auto-start flag.
+func (s *Server) StartCluster(nodeCount int) error {
+	return s.nodeManager.StartCluster(nodeCount)
 }
 
 // apiKeyMiddleware enforces API key authentication when an API key is configured.
