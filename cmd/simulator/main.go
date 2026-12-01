@@ -12,6 +12,19 @@ import (
 	"time"
 )
 
+// Build metadata injected via -ldflags by GoReleaser.
+var (
+	Version = "dev"
+	Commit  = "none"
+	Date    = "unknown"
+	BuiltBy = "unknown"
+)
+
+// VersionString returns the build version information.
+func VersionString() string {
+	return fmt.Sprintf("%s (commit %s, built %s by %s)", Version, Commit, Date, BuiltBy)
+}
+
 // Byzantine behaviours exercised by the simulator.
 const (
 	behaviourEquivocate = "equivocate"
@@ -92,7 +105,13 @@ func main() {
 	latency := flag.Duration("latency", 50*time.Millisecond, "Network latency")
 	packetLoss := flag.Float64("packet-loss", 0.01, "Packet loss rate (0.0-1.0)")
 	enablePartition := flag.Bool("partition", false, "Enable network partitions")
+	showVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(VersionString())
+		return
+	}
 
 	// Validate Byzantine count (must be < n/3)
 	maxByzantine := (*nodeCount - 1) / 3

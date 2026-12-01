@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
+
+	"github.com/Hetti219/DTVN/internal/metrics"
 )
 
 // maxRequestBodySize limits the size of incoming JSON request bodies (1 MB).
@@ -42,6 +45,8 @@ type Server struct {
 	cancel     context.CancelFunc
 	apiKey     string
 	debug      bool
+	enableCORS bool
+	listenHost string
 }
 
 // ValidatorInterface defines the interface for validator operations
@@ -108,13 +113,17 @@ func NewServer(ctx context.Context, cfg *Config, validator ValidatorInterface) (
 		validator: validator,
 		wsClients: make(map[*websocket.Conn]bool),
 		wsUpgrader: websocket.Upgrader{
-			CheckOrigin: checkWSOrigin,
+			CheckOrigin: func(r *http.Request) bool {
+				return checkWSOrigin(r, cfg.Address)
+			},
 		},
-		broadcast: make(chan interface{}, 100),
-		ctx:       serverCtx,
-		cancel:    cancel,
-		apiKey:    cfg.APIKey,
-		debug:     cfg.Debug,
+		broadcast:  make(chan interface{}, 100),
+		ctx:        serverCtx,
+		cancel:     cancel,
+		apiKey:     cfg.APIKey,
+		debug:      cfg.Debug,
+		enableCORS: cfg.EnableCORS,
+		listenHost: cfg.Address,
 	}
 
 	// Setup routes
@@ -168,6 +177,9 @@ func (s *Server) setupRoutes() {
 	// Health check
 	s.router.HandleFunc("/health", s.handleHealthCheck).Methods("GET")
 
+	// Prometheus metrics
+	s.router.Handle("/metrics", metrics.Handler()).Methods("GET")
+
 	// WebSocket
 	s.router.HandleFunc("/ws", s.handleWebSocket)
 
@@ -176,7 +188,7 @@ func (s *Server) setupRoutes() {
 
 	// Middleware
 	s.router.Use(s.loggingMiddleware)
-	if s.wsUpgrader.CheckOrigin != nil {
+	if s.enableCORS {
 		s.router.Use(s.corsMiddleware)
 	}
 	if s.apiKey != "" {
@@ -402,7 +414,9 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Register client
 	s.wsMu.Lock()
 	s.wsClients[conn] = true
+	wsCount := len(s.wsClients)
 	s.wsMu.Unlock()
+	metrics.WebSocketConnections.Set(float64(wsCount))
 
 	fmt.Printf("WebSocket client connected: %s\n", conn.RemoteAddr())
 
@@ -410,7 +424,9 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.wsMu.Lock()
 		delete(s.wsClients, conn)
+		wsCount := len(s.wsClients)
 		s.wsMu.Unlock()
+		metrics.WebSocketConnections.Set(float64(wsCount))
 		if err := conn.Close(); err != nil {
 			fmt.Printf("WebSocket close error: %v\n", err)
 		}
@@ -455,7 +471,9 @@ func (s *Server) broadcastLoop() {
 				}
 				s.wsMu.Lock()
 				delete(s.wsClients, client)
+				remaining := len(s.wsClients)
 				s.wsMu.Unlock()
+				metrics.WebSocketConnections.Set(float64(remaining))
 			}
 		}
 	}
@@ -488,7 +506,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 
 // checkWSOrigin validates WebSocket connection origins to prevent cross-site
 // WebSocket hijacking. It allows same-origin requests, localhost for development, and any additional origins specified
-func checkWSOrigin(r *http.Request) bool {
+func checkWSOrigin(r *http.Request, bindHost string) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true // Non-browser clients (curl, websocat) don't send Origin
@@ -504,9 +522,10 @@ func checkWSOrigin(r *http.Request) bool {
 		return true
 	}
 
-	// Allow localhost origins for development
-	originHost := u.Hostname()
-	if originHost == "localhost" || originHost == "127.0.0.1" || originHost == "::1" {
+	// Loopback origins are only allowed when the server itself is bound to
+	// loopback, otherwise a page on localhost could hijack a remotely exposed
+	// validator's WebSocket.
+	if isLoopbackHost(bindHost) && isLoopbackHost(u.Hostname()) {
 		return true
 	}
 
@@ -521,6 +540,15 @@ func checkWSOrigin(r *http.Request) bool {
 	}
 
 	return false
+}
+
+// isLoopbackHost reports whether host names the local machine.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 // apiKeyMiddleware enforces API key authentication when an API key is configured.

@@ -3,7 +3,6 @@ package metrics
 import (
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -188,20 +187,7 @@ func RegisterMetrics() {
 	}
 }
 
-// Handler returns the Prometheus HTTP handler
+// Handler returns the Prometheus HTTP handler.
 func Handler() http.Handler {
 	return promhttp.Handler()
-}
-
-// StartMetricsServer starts a metrics server on the specified address
-func StartMetricsServer(addr string) error {
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", Handler())
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      30 * time.Second,
-	}
-	return server.ListenAndServe()
 }

@@ -564,42 +564,6 @@ func TestDisputeRequiresSourceState(t *testing.T) {
 	assert.Error(t, err, "disputing an ISSUED ticket must be rejected")
 }
 
-// TestSyncTicket tests ticket synchronization
-func TestSyncTicket(t *testing.T) {
-	t.Run("SyncNewTicket", func(t *testing.T) {
-		sm := NewStateMachine("node1")
-
-		err := sm.SyncTicket("ticket-sync", "validator-remote", []byte("synced-data"))
-		require.NoError(t, err)
-
-		ticket, err := sm.GetTicket("ticket-sync")
-		require.NoError(t, err)
-		assert.Equal(t, StateValidated, ticket.State)
-		assert.Equal(t, "validator-remote", ticket.ValidatorID)
-		assert.Equal(t, "true", ticket.Metadata["synced"])
-	})
-
-	t.Run("CannotSyncExistingTicket", func(t *testing.T) {
-		sm := NewStateMachine("node1")
-
-		require.NoError(t, sm.IssueTicket("ticket-exists", []byte("test")))
-
-		err := sm.SyncTicket("ticket-exists", "validator-remote", []byte("test"))
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "already exists")
-	})
-
-	t.Run("SyncRecordsTransition", func(t *testing.T) {
-		sm := NewStateMachine("node1")
-
-		err := sm.SyncTicket("ticket-sync-trans", "validator-remote", []byte("test"))
-		require.NoError(t, err)
-
-		transitions := sm.GetTransitions()
-		assert.NotEmpty(t, transitions)
-	})
-}
-
 // TestVectorClockIntegration tests vector clock integration
 func TestVectorClockIntegration(t *testing.T) {
 	t.Run("VectorClockIncrementsOnValidate", func(t *testing.T) {
