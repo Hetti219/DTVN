@@ -1175,26 +1175,26 @@ func TestHandleNewViewRejectsNonPrimary(t *testing.T) {
 	assert.Equal(t, int64(0), node.GetView())
 }
 
-// outboundEnvelopes waits for and decodes every message the node broadcast.
-func outboundEnvelopes(t *testing.T, broadcaster *MockBroadcaster) []*pb.ValidatorMessage {
+// waitForEnvelopes waits until the decoded outbound messages satisfy ready.
+func waitForEnvelopes(t *testing.T, broadcaster *MockBroadcaster, ready func([]*pb.ValidatorMessage) bool) []*pb.ValidatorMessage {
 	t.Helper()
 
+	var envelopes []*pb.ValidatorMessage
 	require.Eventually(t, func() bool {
 		broadcaster.mu.Lock()
-		defer broadcaster.mu.Unlock()
-		return len(broadcaster.messages) > 0
-	}, time.Second, 10*time.Millisecond, "expected outbound consensus messages")
+		raw := append([][]byte(nil), broadcaster.messages...)
+		broadcaster.mu.Unlock()
 
-	broadcaster.mu.Lock()
-	raw := append([][]byte(nil), broadcaster.messages...)
-	broadcaster.mu.Unlock()
+		decoded := make([]*pb.ValidatorMessage, 0, len(raw))
+		for _, data := range raw {
+			msg, err := DeserializeValidatorMessage(data)
+			require.NoError(t, err)
+			decoded = append(decoded, msg)
+		}
+		envelopes = decoded
+		return ready(decoded)
+	}, 2*time.Second, 10*time.Millisecond, "expected outbound consensus messages")
 
-	envelopes := make([]*pb.ValidatorMessage, 0, len(raw))
-	for _, data := range raw {
-		msg, err := DeserializeValidatorMessage(data)
-		require.NoError(t, err)
-		envelopes = append(envelopes, msg)
-	}
 	return envelopes
 }
 
@@ -1222,8 +1222,21 @@ func TestByzantineInvalidDigestEmitsBogusPrepare(t *testing.T) {
 		Operation: "VALIDATE", Timestamp: time.Now().Unix(),
 	}))
 
+	envelopes := waitForEnvelopes(t, broadcaster, func(msgs []*pb.ValidatorMessage) bool {
+		var hasPrePrepare, hasPrepare bool
+		for _, msg := range msgs {
+			switch msg.Type {
+			case pb.ValidatorMessage_PRE_PREPARE:
+				hasPrePrepare = true
+			case pb.ValidatorMessage_PREPARE:
+				hasPrepare = true
+			}
+		}
+		return hasPrePrepare && hasPrepare
+	})
+
 	var prePrepareDigest, prepareDigest string
-	for _, msg := range outboundEnvelopes(t, broadcaster) {
+	for _, msg := range envelopes {
 		switch msg.Type {
 		case pb.ValidatorMessage_PRE_PREPARE:
 			prePrepare, err := DeserializePrePrepare(msg.Payload)
@@ -1267,8 +1280,18 @@ func TestByzantineEquivocateEmitsConflictingPrepares(t *testing.T) {
 		Operation: "VALIDATE", Timestamp: time.Now().Unix(),
 	}))
 
+	envelopes := waitForEnvelopes(t, broadcaster, func(msgs []*pb.ValidatorMessage) bool {
+		prepares := 0
+		for _, msg := range msgs {
+			if msg.Type == pb.ValidatorMessage_PREPARE {
+				prepares++
+			}
+		}
+		return prepares >= 2
+	})
+
 	digests := map[string]struct{}{}
-	for _, msg := range outboundEnvelopes(t, broadcaster) {
+	for _, msg := range envelopes {
 		if msg.Type != pb.ValidatorMessage_PREPARE {
 			continue
 		}
