@@ -44,6 +44,7 @@ func TestDoubleValidationPrevention(t *testing.T) {
 	err = cluster.Start()
 	require.NoError(t, err, "Failed to start cluster")
 	time.Sleep(cfg.NodeStartupDelay)
+	require.NoError(t, cluster.SeedTickets(), "Failed to seed tickets")
 
 	// Generate a test ticket
 	ticket := fixtures.GenerateTicket(cfg.TicketPrefix, 1)
@@ -99,7 +100,7 @@ func TestDoubleValidationPrevention(t *testing.T) {
 		}
 	}
 
-	requiredNodes := (cfg.NumNodes*2)/3 + 1
+	requiredNodes := testutil.QuorumSize(cfg.NumNodes)
 	assert.GreaterOrEqual(t, validatedCount, requiredNodes,
 		"Insufficient nodes have validated state")
 
@@ -146,6 +147,7 @@ func TestSimultaneousDoubleValidation(t *testing.T) {
 	err = cluster.Start()
 	require.NoError(t, err, "Failed to start cluster")
 	time.Sleep(cfg.NodeStartupDelay)
+	require.NoError(t, cluster.SeedTickets(), "Failed to seed tickets")
 
 	// Generate a test ticket
 	ticket := fixtures.GenerateTicket(cfg.TicketPrefix, 1)
@@ -174,10 +176,10 @@ func TestSimultaneousDoubleValidation(t *testing.T) {
 	result1 := <-results
 	result2 := <-results
 
-	// The number of concurrent validations that returned success is reported as a
-	// diagnostic only: this scenario never seeds the ticket, so the API answers
-	// "404 Ticket not found" and both calls are expected to fail. The
-	// authoritative check is the consensus-level state comparison further down.
+	// A second consensus round for an already-validated ticket is treated as
+	// idempotent by the state-machine handler, so both API calls may report
+	// success. The property this scenario guarantees is that the ticket is
+	// validated exactly once, not that exactly one API call succeeds.
 	successCount := 0
 	if result1 == nil {
 		successCount++
@@ -186,8 +188,8 @@ func TestSimultaneousDoubleValidation(t *testing.T) {
 		successCount++
 	}
 
-	// Due to timing, both might succeed initially but consensus should prevent double validation
 	t.Logf("Validation results: node1=%v, node2=%v (successful validations: %d)", result1, result2, successCount)
+	assert.GreaterOrEqual(t, successCount, 1, "at least one validation must be accepted")
 
 	// Wait for consensus
 	time.Sleep(cfg.ConsensusWaitTime)
@@ -209,10 +211,23 @@ func TestSimultaneousDoubleValidation(t *testing.T) {
 		}
 	}
 
-	// All nodes should see exactly one instance of the ticket
+	// All healthy nodes should see exactly one instance of the ticket.
 	for id, count := range ticketCounts {
 		fmt.Printf("Ticket %s seen on %d nodes\n", id, count)
+		assert.Equal(t, len(healthyNodes), count,
+			"every healthy node must hold exactly one copy of the ticket")
 	}
+
+	// The ticket must end VALIDATED on the healthy cluster.
+	validatedCount := 0
+	for _, node := range healthyNodes {
+		if ticketState(node, ticket.ID) == "VALIDATED" {
+			validatedCount++
+		}
+	}
+	requiredNodes := testutil.QuorumSize(cfg.NumNodes)
+	assert.GreaterOrEqual(t, validatedCount, requiredNodes,
+		"the ticket must be validated exactly once across the cluster")
 
 	// Verify state consistency
 	consistency, err := cluster.CheckStateConsistency()

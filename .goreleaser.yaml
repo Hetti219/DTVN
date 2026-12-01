@@ -10,9 +10,10 @@ builds:
     main: ./cmd/validator
     binary: dtvn-validator
     env:
-      - CGO_ENABLED=1
+      - CGO_ENABLED=0
     goos:
       - linux
+      - darwin
     goarch:
       - amd64
       - arm64
@@ -27,9 +28,28 @@ builds:
     main: ./cmd/simulator
     binary: dtvn-simulator
     env:
-      - CGO_ENABLED=1
+      - CGO_ENABLED=0
     goos:
       - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X main.Version={{.Version}}
+      - -X main.Commit={{.Commit}}
+      - -X main.Date={{.Date}}
+      - -X main.BuiltBy=goreleaser
+
+  - id: supervisor
+    main: ./cmd/supervisor
+    binary: dtvn-supervisor
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
     goarch:
       - amd64
       - arm64
@@ -42,7 +62,8 @@ builds:
 
 archives:
   - id: dtvn
-    format: tar.gz
+    formats:
+      - tar.gz
     name_template: >-
       {{ .ProjectName }}_
       {{- title .Os }}_
@@ -52,8 +73,6 @@ archives:
       {{- if .Arm }}v{{ .Arm }}{{ end }}
     files:
       - README.md
-      - USER_GUIDE.md
-      - QUICKSTART.md
       - LICENSE
       - config/validator.yaml
 
@@ -62,7 +81,7 @@ checksum:
   algorithm: sha256
 
 snapshot:
-  name_template: "{{ incpatch .Version }}-next"
+  version_template: "{{ incpatch .Version }}-next"
 
 changelog:
   sort: asc
@@ -104,7 +123,8 @@ release:
 
     ### Installation
 
-    Download the appropriate binary for your platform below.
+    Download the appropriate archive for your platform below. Each archive
+    contains the validator, simulator and supervisor binaries.
 
   footer: |
     ### Full Changelog
@@ -118,8 +138,6 @@ release:
 sboms:
   - id: archive
     artifacts: archive
-    documents:
-      - "{{ .Binary }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}.sbom.json"
 
 signs:
   - cmd: cosign

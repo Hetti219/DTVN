@@ -13,6 +13,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/Hetti219/DTVN/internal/metrics"
 	pb "github.com/Hetti219/DTVN/proto"
 )
 
@@ -122,6 +123,7 @@ func (g *GossipEngine) Publish(payload []byte) error {
 
 	// Add to cache
 	g.cache.Add(msg)
+	metrics.GossipCacheSize.Set(float64(g.cache.Size()))
 
 	// Add to sent messages
 	g.mu.Lock()
@@ -176,11 +178,15 @@ func (g *GossipEngine) ReceivePayload(payload []byte, sender peer.ID) error {
 func (g *GossipEngine) ReceiveMessage(msg *Message) error {
 	// Check if we've seen this message
 	if g.cache.Contains(msg.ID) {
+		metrics.GossipCacheHits.Inc()
 		return nil // Already processed
 	}
 
 	// Add to cache
+	metrics.GossipCacheMisses.Inc()
 	g.cache.Add(msg)
+	metrics.GossipMessagesReceived.Inc()
+	metrics.GossipCacheSize.Set(float64(g.cache.Size()))
 
 	// Add ourselves to seen list
 	msg.SeenBy = append(msg.SeenBy, g.nodeID)
@@ -274,7 +280,9 @@ func (g *GossipEngine) disseminateMessage(msg *Message) {
 
 			if err := g.peers.SendMessage(ctx, pid, data); err != nil {
 				fmt.Printf("Failed to send message to peer %s: %v\n", pid, err)
+				return
 			}
+			metrics.GossipMessagesSent.Inc()
 		}(peerID)
 	}
 }

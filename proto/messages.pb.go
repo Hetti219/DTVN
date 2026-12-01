@@ -1112,298 +1112,6 @@ func (x *GossipMessage) GetTimestamp() int64 {
 	return 0
 }
 
-// PeerInfo for peer discovery
-type PeerInfo struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	PeerId        string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
-	Addresses     []string               `protobuf:"bytes,2,rep,name=addresses,proto3" json:"addresses,omitempty"`
-	LastSeen      int64                  `protobuf:"varint,3,opt,name=last_seen,json=lastSeen,proto3" json:"last_seen,omitempty"`
-	IsValidator   bool                   `protobuf:"varint,4,opt,name=is_validator,json=isValidator,proto3" json:"is_validator,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *PeerInfo) Reset() {
-	*x = PeerInfo{}
-	mi := &file_proto_messages_proto_msgTypes[13]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *PeerInfo) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*PeerInfo) ProtoMessage() {}
-
-func (x *PeerInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[13]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use PeerInfo.ProtoReflect.Descriptor instead.
-func (*PeerInfo) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{13}
-}
-
-func (x *PeerInfo) GetPeerId() string {
-	if x != nil {
-		return x.PeerId
-	}
-	return ""
-}
-
-func (x *PeerInfo) GetAddresses() []string {
-	if x != nil {
-		return x.Addresses
-	}
-	return nil
-}
-
-func (x *PeerInfo) GetLastSeen() int64 {
-	if x != nil {
-		return x.LastSeen
-	}
-	return 0
-}
-
-func (x *PeerInfo) GetIsValidator() bool {
-	if x != nil {
-		return x.IsValidator
-	}
-	return false
-}
-
-// HealthCheck message
-type HealthCheck struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Timestamp     int64                  `protobuf:"varint,2,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
-	Status        *NodeStatus            `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"`
-	Stats         *NetworkStats          `protobuf:"bytes,4,opt,name=stats,proto3" json:"stats,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *HealthCheck) Reset() {
-	*x = HealthCheck{}
-	mi := &file_proto_messages_proto_msgTypes[14]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *HealthCheck) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*HealthCheck) ProtoMessage() {}
-
-func (x *HealthCheck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[14]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use HealthCheck.ProtoReflect.Descriptor instead.
-func (*HealthCheck) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{14}
-}
-
-func (x *HealthCheck) GetNodeId() string {
-	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
-func (x *HealthCheck) GetTimestamp() int64 {
-	if x != nil {
-		return x.Timestamp
-	}
-	return 0
-}
-
-func (x *HealthCheck) GetStatus() *NodeStatus {
-	if x != nil {
-		return x.Status
-	}
-	return nil
-}
-
-func (x *HealthCheck) GetStats() *NetworkStats {
-	if x != nil {
-		return x.Stats
-	}
-	return nil
-}
-
-// NodeStatus represents current node status
-type NodeStatus struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	IsHealthy       bool                   `protobuf:"varint,1,opt,name=is_healthy,json=isHealthy,proto3" json:"is_healthy,omitempty"`
-	CurrentView     int64                  `protobuf:"varint,2,opt,name=current_view,json=currentView,proto3" json:"current_view,omitempty"`
-	CurrentSequence int64                  `protobuf:"varint,3,opt,name=current_sequence,json=currentSequence,proto3" json:"current_sequence,omitempty"`
-	ConnectedPeers  int32                  `protobuf:"varint,4,opt,name=connected_peers,json=connectedPeers,proto3" json:"connected_peers,omitempty"`
-	Role            string                 `protobuf:"bytes,5,opt,name=role,proto3" json:"role,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
-}
-
-func (x *NodeStatus) Reset() {
-	*x = NodeStatus{}
-	mi := &file_proto_messages_proto_msgTypes[15]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *NodeStatus) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*NodeStatus) ProtoMessage() {}
-
-func (x *NodeStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[15]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use NodeStatus.ProtoReflect.Descriptor instead.
-func (*NodeStatus) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{15}
-}
-
-func (x *NodeStatus) GetIsHealthy() bool {
-	if x != nil {
-		return x.IsHealthy
-	}
-	return false
-}
-
-func (x *NodeStatus) GetCurrentView() int64 {
-	if x != nil {
-		return x.CurrentView
-	}
-	return 0
-}
-
-func (x *NodeStatus) GetCurrentSequence() int64 {
-	if x != nil {
-		return x.CurrentSequence
-	}
-	return 0
-}
-
-func (x *NodeStatus) GetConnectedPeers() int32 {
-	if x != nil {
-		return x.ConnectedPeers
-	}
-	return 0
-}
-
-func (x *NodeStatus) GetRole() string {
-	if x != nil {
-		return x.Role
-	}
-	return ""
-}
-
-// NetworkStats for monitoring
-type NetworkStats struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	MessagesSent     int64                  `protobuf:"varint,1,opt,name=messages_sent,json=messagesSent,proto3" json:"messages_sent,omitempty"`
-	MessagesReceived int64                  `protobuf:"varint,2,opt,name=messages_received,json=messagesReceived,proto3" json:"messages_received,omitempty"`
-	ConsensusRounds  int64                  `protobuf:"varint,3,opt,name=consensus_rounds,json=consensusRounds,proto3" json:"consensus_rounds,omitempty"`
-	FailedConsensus  int64                  `protobuf:"varint,4,opt,name=failed_consensus,json=failedConsensus,proto3" json:"failed_consensus,omitempty"`
-	AvgLatencyMs     float64                `protobuf:"fixed64,5,opt,name=avg_latency_ms,json=avgLatencyMs,proto3" json:"avg_latency_ms,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
-}
-
-func (x *NetworkStats) Reset() {
-	*x = NetworkStats{}
-	mi := &file_proto_messages_proto_msgTypes[16]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *NetworkStats) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*NetworkStats) ProtoMessage() {}
-
-func (x *NetworkStats) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[16]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use NetworkStats.ProtoReflect.Descriptor instead.
-func (*NetworkStats) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{16}
-}
-
-func (x *NetworkStats) GetMessagesSent() int64 {
-	if x != nil {
-		return x.MessagesSent
-	}
-	return 0
-}
-
-func (x *NetworkStats) GetMessagesReceived() int64 {
-	if x != nil {
-		return x.MessagesReceived
-	}
-	return 0
-}
-
-func (x *NetworkStats) GetConsensusRounds() int64 {
-	if x != nil {
-		return x.ConsensusRounds
-	}
-	return 0
-}
-
-func (x *NetworkStats) GetFailedConsensus() int64 {
-	if x != nil {
-		return x.FailedConsensus
-	}
-	return 0
-}
-
-func (x *NetworkStats) GetAvgLatencyMs() float64 {
-	if x != nil {
-		return x.AvgLatencyMs
-	}
-	return 0
-}
-
 // StateSyncRequest message for requesting state from peers
 type StateSyncRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1416,7 +1124,7 @@ type StateSyncRequest struct {
 
 func (x *StateSyncRequest) Reset() {
 	*x = StateSyncRequest{}
-	mi := &file_proto_messages_proto_msgTypes[17]
+	mi := &file_proto_messages_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1428,7 +1136,7 @@ func (x *StateSyncRequest) String() string {
 func (*StateSyncRequest) ProtoMessage() {}
 
 func (x *StateSyncRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[17]
+	mi := &file_proto_messages_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1441,7 +1149,7 @@ func (x *StateSyncRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StateSyncRequest.ProtoReflect.Descriptor instead.
 func (*StateSyncRequest) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{17}
+	return file_proto_messages_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *StateSyncRequest) GetRequesterId() string {
@@ -1480,7 +1188,7 @@ type StateSyncResponse struct {
 
 func (x *StateSyncResponse) Reset() {
 	*x = StateSyncResponse{}
-	mi := &file_proto_messages_proto_msgTypes[18]
+	mi := &file_proto_messages_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1492,7 +1200,7 @@ func (x *StateSyncResponse) String() string {
 func (*StateSyncResponse) ProtoMessage() {}
 
 func (x *StateSyncResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_messages_proto_msgTypes[18]
+	mi := &file_proto_messages_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1505,7 +1213,7 @@ func (x *StateSyncResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StateSyncResponse.ProtoReflect.Descriptor instead.
 func (*StateSyncResponse) Descriptor() ([]byte, []int) {
-	return file_proto_messages_proto_rawDescGZIP(), []int{18}
+	return file_proto_messages_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *StateSyncResponse) GetResponderId() string {
@@ -1646,31 +1354,7 @@ const file_proto_messages_proto_rawDesc = "" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12\x10\n" +
 	"\x03ttl\x18\x03 \x01(\x05R\x03ttl\x12\x17\n" +
 	"\aseen_by\x18\x04 \x03(\tR\x06seenBy\x12\x1c\n" +
-	"\ttimestamp\x18\x05 \x01(\x03R\ttimestamp\"\x81\x01\n" +
-	"\bPeerInfo\x12\x17\n" +
-	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12\x1c\n" +
-	"\taddresses\x18\x02 \x03(\tR\taddresses\x12\x1b\n" +
-	"\tlast_seen\x18\x03 \x01(\x03R\blastSeen\x12!\n" +
-	"\fis_validator\x18\x04 \x01(\bR\visValidator\"\xa2\x01\n" +
-	"\vHealthCheck\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1c\n" +
-	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\x12-\n" +
-	"\x06status\x18\x03 \x01(\v2\x15.validator.NodeStatusR\x06status\x12-\n" +
-	"\x05stats\x18\x04 \x01(\v2\x17.validator.NetworkStatsR\x05stats\"\xb6\x01\n" +
-	"\n" +
-	"NodeStatus\x12\x1d\n" +
-	"\n" +
-	"is_healthy\x18\x01 \x01(\bR\tisHealthy\x12!\n" +
-	"\fcurrent_view\x18\x02 \x01(\x03R\vcurrentView\x12)\n" +
-	"\x10current_sequence\x18\x03 \x01(\x03R\x0fcurrentSequence\x12'\n" +
-	"\x0fconnected_peers\x18\x04 \x01(\x05R\x0econnectedPeers\x12\x12\n" +
-	"\x04role\x18\x05 \x01(\tR\x04role\"\xdc\x01\n" +
-	"\fNetworkStats\x12#\n" +
-	"\rmessages_sent\x18\x01 \x01(\x03R\fmessagesSent\x12+\n" +
-	"\x11messages_received\x18\x02 \x01(\x03R\x10messagesReceived\x12)\n" +
-	"\x10consensus_rounds\x18\x03 \x01(\x03R\x0fconsensusRounds\x12)\n" +
-	"\x10failed_consensus\x18\x04 \x01(\x03R\x0ffailedConsensus\x12$\n" +
-	"\x0eavg_latency_ms\x18\x05 \x01(\x01R\favgLatencyMs\"x\n" +
+	"\ttimestamp\x18\x05 \x01(\x03R\ttimestamp\"x\n" +
 	"\x10StateSyncRequest\x12!\n" +
 	"\frequester_id\x18\x01 \x01(\tR\vrequesterId\x12#\n" +
 	"\rlast_sequence\x18\x02 \x01(\x03R\flastSequence\x12\x1c\n" +
@@ -1708,7 +1392,7 @@ func file_proto_messages_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_messages_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_proto_messages_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_proto_messages_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_proto_messages_proto_goTypes = []any{
 	(TicketOperation)(0),       // 0: validator.TicketOperation
 	(State)(0),                 // 1: validator.State
@@ -1726,13 +1410,9 @@ var file_proto_messages_proto_goTypes = []any{
 	(*Request)(nil),            // 13: validator.Request
 	(*TicketState)(nil),        // 14: validator.TicketState
 	(*GossipMessage)(nil),      // 15: validator.GossipMessage
-	(*PeerInfo)(nil),           // 16: validator.PeerInfo
-	(*HealthCheck)(nil),        // 17: validator.HealthCheck
-	(*NodeStatus)(nil),         // 18: validator.NodeStatus
-	(*NetworkStats)(nil),       // 19: validator.NetworkStats
-	(*StateSyncRequest)(nil),   // 20: validator.StateSyncRequest
-	(*StateSyncResponse)(nil),  // 21: validator.StateSyncResponse
-	nil,                        // 22: validator.VectorClock.ClocksEntry
+	(*StateSyncRequest)(nil),   // 16: validator.StateSyncRequest
+	(*StateSyncResponse)(nil),  // 17: validator.StateSyncResponse
+	nil,                        // 18: validator.VectorClock.ClocksEntry
 }
 var file_proto_messages_proto_depIdxs = []int32{
 	2,  // 0: validator.ValidatorMessage.type:type_name -> validator.ValidatorMessage.Type
@@ -1740,18 +1420,16 @@ var file_proto_messages_proto_depIdxs = []int32{
 	8,  // 2: validator.ViewChange.prepared:type_name -> validator.PreparedProof
 	14, // 3: validator.StateUpdate.tickets:type_name -> validator.TicketState
 	12, // 4: validator.StateUpdate.vector_clock:type_name -> validator.VectorClock
-	22, // 5: validator.VectorClock.clocks:type_name -> validator.VectorClock.ClocksEntry
+	18, // 5: validator.VectorClock.clocks:type_name -> validator.VectorClock.ClocksEntry
 	0,  // 6: validator.Request.operation:type_name -> validator.TicketOperation
 	1,  // 7: validator.TicketState.state:type_name -> validator.State
 	12, // 8: validator.TicketState.vector_clock:type_name -> validator.VectorClock
-	18, // 9: validator.HealthCheck.status:type_name -> validator.NodeStatus
-	19, // 10: validator.HealthCheck.stats:type_name -> validator.NetworkStats
-	14, // 11: validator.StateSyncResponse.validated_tickets:type_name -> validator.TicketState
-	12, // [12:12] is the sub-list for method output_type
-	12, // [12:12] is the sub-list for method input_type
-	12, // [12:12] is the sub-list for extension type_name
-	12, // [12:12] is the sub-list for extension extendee
-	0,  // [0:12] is the sub-list for field type_name
+	14, // 9: validator.StateSyncResponse.validated_tickets:type_name -> validator.TicketState
+	10, // [10:10] is the sub-list for method output_type
+	10, // [10:10] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_proto_messages_proto_init() }
@@ -1765,7 +1443,7 @@ func file_proto_messages_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_messages_proto_rawDesc), len(file_proto_messages_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   20,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

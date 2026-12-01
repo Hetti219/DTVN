@@ -615,6 +615,29 @@ func TestBroadcast(t *testing.T) {
 	})
 }
 
+// TestConnectionGaterBlocksPeers verifies the in-process partition primitive.
+func TestConnectionGaterBlocksPeers(t *testing.T) {
+	ctx := context.Background()
+
+	host1, err := NewP2PHost(ctx, &Config{ListenPort: 0, NodeID: "gater-host-1"})
+	require.NoError(t, err)
+	defer host1.Close()
+
+	host2, err := NewP2PHost(ctx, &Config{ListenPort: 0, NodeID: "gater-host-2"})
+	require.NoError(t, err)
+	defer host2.Close()
+
+	addr := peer.AddrInfo{ID: host2.ID(), Addrs: host2.Addrs()}
+
+	host1.BlockPeer(host2.ID())
+	assert.Error(t, host1.Connect(ctx, addr), "a blocked peer must not be dialable")
+
+	host1.UnblockPeer(host2.ID())
+	require.Eventually(t, func() bool {
+		return host1.Connect(ctx, addr) == nil
+	}, 5*time.Second, 200*time.Millisecond, "the peer must be dialable again after unblocking")
+}
+
 // TestBroadcastPartialFailureIsNotTotalFailure verifies that a broadcast only
 // reports an error when every peer failed.
 func TestBroadcastPartialFailureIsNotTotalFailure(t *testing.T) {

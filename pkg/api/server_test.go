@@ -28,6 +28,8 @@ type MockValidator struct {
 	getPeersErr   error
 	getConfigErr  error
 	stats         map[string]interface{}
+	blockedPeer   string
+	unblockedPeer string
 }
 
 func NewMockValidator() *MockValidator {
@@ -169,6 +171,115 @@ func (m *MockValidator) GetStorageEntries() map[string]interface{} {
 		"total_tickets": 0,
 		"db_stats":      map[string]interface{}{},
 	}
+}
+
+func (m *MockValidator) BlockPeer(peerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.blockedPeer = peerID
+	return nil
+}
+
+func (m *MockValidator) UnblockPeer(peerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.unblockedPeer = peerID
+	return nil
+}
+
+// TestDebugPeerEndpoints verifies that the test-only partition endpoints are
+// registered only in debug mode and reach the validator.
+func TestDebugPeerEndpoints(t *testing.T) {
+	validator := NewMockValidator()
+	server, err := NewServer(context.Background(), &Config{
+		Address: "localhost",
+		Port:    8080,
+		Debug:   true,
+	}, validator)
+	require.NoError(t, err)
+
+	body, err := json.Marshal(PeerRequest{PeerID: "peer-x"})
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/debug/block-peer", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/debug/unblock-peer", bytes.NewReader(body))
+	rec = httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	validator.mu.RLock()
+	assert.Equal(t, "peer-x", validator.blockedPeer)
+	assert.Equal(t, "peer-x", validator.unblockedPeer)
+	validator.mu.RUnlock()
+
+	// Without debug, the endpoints must not exist.
+	prod, err := NewServer(context.Background(), &Config{Address: "localhost", Port: 8080}, validator)
+	require.NoError(t, err)
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/debug/block-peer", bytes.NewReader(body))
+	rec = httptest.NewRecorder()
+	prod.router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+// TestWSOriginPolicy verifies loopback origins are only trusted when the
+// server itself is bound to loopback.
+func TestWSOriginPolicy(t *testing.T) {
+	makeReq := func(origin, host string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "http://localhost/ws", nil)
+		req.Host = host
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		return req
+	}
+
+	assert.True(t, checkWSOrigin(makeReq("", "localhost:8080"), "0.0.0.0"),
+		"requests without an Origin are non-browser clients")
+	assert.True(t, checkWSOrigin(makeReq("http://localhost:8080", "localhost:8080"), "0.0.0.0"),
+		"same-origin requests are allowed")
+	assert.False(t, checkWSOrigin(makeReq("http://localhost:3000", "validator.example:8080"), "0.0.0.0"),
+		"a loopback origin must not be trusted by a remotely bound server")
+	assert.True(t, checkWSOrigin(makeReq("http://localhost:3000", "127.0.0.1:8080"), "127.0.0.1"),
+		"a loopback origin is allowed when the server is bound to loopback")
+	assert.False(t, checkWSOrigin(makeReq("http://evil.example", "validator.example:8080"), "0.0.0.0"))
+}
+
+// TestEnableCORSGatesWildcard verifies the wildcard CORS header is opt-in.
+func TestEnableCORSGatesWildcard(t *testing.T) {
+	validator := NewMockValidator()
+
+	off, err := NewServer(context.Background(), &Config{Address: "localhost", Port: 8080}, validator)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.Header.Set("Origin", "http://example.com")
+	rec := httptest.NewRecorder()
+	off.router.ServeHTTP(rec, req)
+	assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+
+	on, err := NewServer(context.Background(), &Config{
+		Address:    "localhost",
+		Port:       8080,
+		EnableCORS: true,
+	}, validator)
+	require.NoError(t, err)
+	rec = httptest.NewRecorder()
+	on.router.ServeHTTP(rec, req)
+	assert.Equal(t, "*", rec.Header().Get("Access-Control-Allow-Origin"))
+}
+
+// TestMetricsEndpoint verifies the Prometheus endpoint is reachable.
+func TestMetricsEndpoint(t *testing.T) {
+	server, _ := createTestServer(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
 }
 
 // Helper function to create a test server

@@ -12,8 +12,10 @@ import (
 	"sync/atomic"
 
 	internalcrypto "github.com/Hetti219/DTVN/internal/crypto"
+	"github.com/Hetti219/DTVN/internal/metrics"
 
 	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/control"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -23,6 +25,70 @@ import (
 	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
 	"github.com/multiformats/go-multiaddr"
 )
+
+// disconnectReasonBlockedPeer is the DisconnectReason reported when the gater
+// rejects a peer. libp2p's control.DisconnectReason defines no named
+// constants, so a local sentinel is used.
+const disconnectReasonBlockedPeer = 1
+
+// connectionGater blocks connections to peers in the blocked set.
+//
+// It implements libp2p's connmgr.ConnectionGater, which is consulted at dial,
+// accept, handshake, and upgrade time. Blocking a peer therefore prevents new
+// connections from forming; ClosePeer tears down existing ones.
+type connectionGater struct {
+	mu      sync.RWMutex
+	blocked map[peer.ID]bool
+}
+
+func newConnectionGater() *connectionGater {
+	return &connectionGater{blocked: make(map[peer.ID]bool)}
+}
+
+// Block blocks all connections to id.
+func (g *connectionGater) Block(id peer.ID) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.blocked[id] = true
+}
+
+// Unblock re-enables connections to id.
+func (g *connectionGater) Unblock(id peer.ID) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.blocked, id)
+}
+
+func (g *connectionGater) isBlocked(id peer.ID) bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.blocked[id]
+}
+
+// InterceptPeerDial implements connmgr.ConnectionGater.
+func (g *connectionGater) InterceptPeerDial(p peer.ID) bool { return !g.isBlocked(p) }
+
+// InterceptAddrDial implements connmgr.ConnectionGater.
+func (g *connectionGater) InterceptAddrDial(p peer.ID, _ multiaddr.Multiaddr) bool {
+	return !g.isBlocked(p)
+}
+
+// InterceptAccept implements connmgr.ConnectionGater. The remote peer is not
+// known yet, so it always accepts; later hooks enforce the block.
+func (g *connectionGater) InterceptAccept(_ network.ConnMultiaddrs) bool { return true }
+
+// InterceptSecured implements connmgr.ConnectionGater.
+func (g *connectionGater) InterceptSecured(_ network.Direction, p peer.ID, _ network.ConnMultiaddrs) bool {
+	return !g.isBlocked(p)
+}
+
+// InterceptUpgraded implements connmgr.ConnectionGater.
+func (g *connectionGater) InterceptUpgraded(c network.Conn) (bool, control.DisconnectReason) {
+	if g.isBlocked(c.RemotePeer()) {
+		return false, control.DisconnectReason(disconnectReasonBlockedPeer)
+	}
+	return true, control.DisconnectReason(0)
+}
 
 const (
 	// ProtocolID is the protocol identifier for validator communication
@@ -42,6 +108,7 @@ type P2PHost struct {
 	peers    map[peer.ID]*PeerConnection
 	handlers map[string]MessageHandler
 	router   *MessageRouter
+	gater    *connectionGater
 }
 
 // PeerConnection represents a connection to a peer
@@ -144,9 +211,12 @@ func NewP2PHost(ctx context.Context, cfg *Config) (*P2PHost, error) {
 		return nil, fmt.Errorf("failed to create listen address: %w", err)
 	}
 
+	gater := newConnectionGater()
+
 	// Create libp2p host with options
 	h, err := libp2p.New(
 		libp2p.Identity(privKey),
+		libp2p.ConnectionGater(gater),
 		libp2p.ListenAddrs(listenAddr),
 		// Enable multiple transports
 		libp2p.DefaultTransports,
@@ -172,6 +242,7 @@ func NewP2PHost(ctx context.Context, cfg *Config) (*P2PHost, error) {
 		cancel:   cancel,
 		peers:    make(map[peer.ID]*PeerConnection),
 		handlers: make(map[string]MessageHandler),
+		gater:    gater,
 	}
 
 	// Set up stream handler
@@ -191,6 +262,7 @@ func NewP2PHost(ctx context.Context, cfg *Config) (*P2PHost, error) {
 				fmt.Printf("P2P: ✅ Peer connected: %s\n", peerID)
 			}
 			p2pHost.mu.Unlock()
+			metrics.PeerCount.Set(float64(p2pHost.GetPeerCount()))
 		},
 		DisconnectedF: func(n network.Network, conn network.Conn) {
 			peerID := conn.RemotePeer()
@@ -201,6 +273,7 @@ func NewP2PHost(ctx context.Context, cfg *Config) (*P2PHost, error) {
 				p2pHost.mu.Unlock()
 				fmt.Printf("P2P: ❌ Peer disconnected: %s\n", peerID)
 			}
+			metrics.PeerCount.Set(float64(p2pHost.GetPeerCount()))
 		},
 	})
 
@@ -264,6 +337,9 @@ func (p *P2PHost) SendMessage(ctx context.Context, peerID peer.ID, data []byte) 
 	if _, err := stream.Write(data); err != nil {
 		return fmt.Errorf("failed to write message data: %w", err)
 	}
+
+	metrics.NetworkMessagesSent.Inc()
+	metrics.NetworkBytesTransmitted.Add(float64(len(data)))
 
 	// Update stats
 	p.mu.Lock()
@@ -409,6 +485,9 @@ func (p *P2PHost) handleStream(stream network.Stream) {
 		return
 	}
 
+	metrics.NetworkMessagesReceived.Inc()
+	metrics.NetworkBytesTransmitted.Add(float64(len(data)))
+
 	// Update stats
 	p.mu.Lock()
 	if peerConn, exists := p.peers[peerID]; exists {
@@ -475,11 +554,47 @@ func (p *P2PHost) GetConnectedPeers() []peer.AddrInfo {
 	return peerInfos
 }
 
+// BlockPeer blocks all connections to the given peer and tears down any
+// existing connection.
+func (p *P2PHost) BlockPeer(id peer.ID) {
+	p.gater.Block(id)
+	_ = p.host.Network().ClosePeer(id)
+}
+
+// UnblockPeer re-enables connections to the given peer.
+func (p *P2PHost) UnblockPeer(id peer.ID) {
+	p.gater.Unblock(id)
+}
+
 // GetPeerCount returns the number of connected peers
 func (p *P2PHost) GetPeerCount() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return len(p.peers)
+}
+
+// GetMessagesSent returns the total number of messages sent to peers.
+func (p *P2PHost) GetMessagesSent() int64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	var total int64
+	for _, conn := range p.peers {
+		total += conn.MessagesSent
+	}
+	return total
+}
+
+// GetMessagesReceived returns the total number of messages received from peers.
+func (p *P2PHost) GetMessagesReceived() int64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	var total int64
+	for _, conn := range p.peers {
+		total += conn.MessagesRecvd
+	}
+	return total
 }
 
 // Close shuts down the host and all connections
