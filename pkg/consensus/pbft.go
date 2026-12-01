@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/Hetti219/DTVN/internal/crypto"
+	"github.com/Hetti219/DTVN/internal/metrics"
+	"github.com/Hetti219/DTVN/internal/types"
 	pb "github.com/Hetti219/DTVN/proto"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -383,8 +385,9 @@ func (n *PBFTNode) ProposeRequest(req *Request) error {
 		// Multi-node setup: check if we have enough peers
 		if activeNodes < requiredQuorum {
 			n.mu.Unlock()
-			return fmt.Errorf("insufficient peers for consensus: have %d nodes (including self), need %d for quorum (connected peers: %d, expected: %d)",
-				activeNodes, requiredQuorum, currentPeerCount, n.totalNodes-1)
+			return fmt.Errorf("insufficient peers for consensus: have %d nodes (including self), need %d for quorum (connected peers: %d, expected: %d): %w",
+				activeNodes, requiredQuorum, currentPeerCount, n.totalNodes-1,
+				&types.ErrInsufficientQuorum{Required: requiredQuorum, Actual: activeNodes})
 		}
 
 		// Warn if we don't have all expected peers
@@ -459,13 +462,15 @@ func (n *PBFTNode) handlePrePrepare(msg *PrePrepareMsg) error {
 
 	// Validate view
 	if msg.View != n.view {
-		return fmt.Errorf("view mismatch: expected %d, got %d", n.view, msg.View)
+		return fmt.Errorf("view mismatch: expected %d, got %d: %w", n.view, msg.View,
+			&types.ErrConsensusFailure{Sequence: msg.Sequence, Reason: "pre-prepare view mismatch"})
 	}
 
 	// Validate digest
 	digest := n.computeDigest(msg.Request)
 	if digest != msg.Digest {
-		return fmt.Errorf("digest mismatch")
+		return fmt.Errorf("digest mismatch: %w",
+			&types.ErrConsensusFailure{Sequence: msg.Sequence, Reason: "pre-prepare digest mismatch"})
 	}
 
 	// Only the elected primary for this view may propose. The SenderID comes
@@ -603,7 +608,8 @@ func (n *PBFTNode) HandlePrepare(msg *PrepareMsg) error {
 
 	// Validate view
 	if msg.View != n.view {
-		return fmt.Errorf("view mismatch")
+		return fmt.Errorf("view mismatch: %w",
+			&types.ErrConsensusFailure{Sequence: msg.Sequence, Reason: "prepare view mismatch"})
 	}
 
 	// The vote only counts when it arrives via the peer bound to the voter.
@@ -650,7 +656,8 @@ func (n *PBFTNode) HandleCommit(msg *CommitMsg) error {
 
 	// Validate view
 	if msg.View != n.view {
-		return fmt.Errorf("view mismatch")
+		return fmt.Errorf("view mismatch: %w",
+			&types.ErrConsensusFailure{Sequence: msg.Sequence, Reason: "commit view mismatch"})
 	}
 
 	// The vote only counts when it arrives via the peer bound to the voter.
@@ -786,10 +793,13 @@ func (n *PBFTNode) moveToCommitPhase(sequence int64, digest string) error {
 
 // executeRequest executes a request after consensus is reached
 func (n *PBFTNode) executeRequest(sequence int64) error {
+	metrics.ConsensusRoundsTotal.Inc()
+
 	req, exists := n.requestLog[sequence]
 	if !exists {
-		err := fmt.Errorf("request not found for sequence %d", sequence)
-		return err
+		metrics.ConsensusFailureTotal.Inc()
+		return fmt.Errorf("request not found for sequence %d: %w", sequence,
+			&types.ErrConsensusFailure{Sequence: sequence, Reason: "request missing from log"})
 	}
 
 	fmt.Printf("PBFT: ✅ Consensus reached for seq %d, executing request for ticket %s\n", sequence, req.TicketID)
@@ -808,11 +818,13 @@ func (n *PBFTNode) executeRequest(sequence int64) error {
 
 	// Invoke callback for this request (notifies waiting API call)
 	if handlerErr != nil {
+		metrics.ConsensusFailureTotal.Inc()
 		n.invokeCallback(req.RequestID, false, handlerErr)
 		return handlerErr
 	}
 
 	fmt.Printf("PBFT: ✅ Request executed successfully for ticket %s\n", req.TicketID)
+	metrics.ConsensusSuccessTotal.Inc()
 	n.consensusRounds++
 
 	// Call state replicator to ensure reliable state propagation to all peers

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/Hetti219/DTVN/internal/types"
 )
 
 // TicketState represents the state of a ticket
@@ -121,7 +123,8 @@ func (sm *StateMachine) ValidateTicket(ticketID, validatorID string, data []byte
 	// Ticket must exist — it should have been issued (sold) before validation
 	ticket, exists := sm.currentState[ticketID]
 	if !exists {
-		return fmt.Errorf("ticket %s not found — ticket must be issued before validation", ticketID)
+		return fmt.Errorf("ticket must be issued before validation: %w",
+			&types.ErrTicketNotFound{TicketID: ticketID})
 	}
 
 	// Only ISSUED tickets can be validated — use switch for clarity and efficiency
@@ -129,13 +132,17 @@ func (sm *StateMachine) ValidateTicket(ticketID, validatorID string, data []byte
 	case StateIssued:
 		// OK, proceed
 	case StateValidated:
-		return fmt.Errorf("ticket %s already validated", ticketID)
+		return fmt.Errorf("ticket %s already validated: %w", ticketID,
+			&types.ErrInvalidState{TicketID: ticketID, FromState: string(ticket.State), ToState: string(StateValidated)})
 	case StateConsumed:
-		return fmt.Errorf("ticket %s already consumed", ticketID)
+		return fmt.Errorf("ticket %s already consumed: %w", ticketID,
+			&types.ErrInvalidState{TicketID: ticketID, FromState: string(ticket.State), ToState: string(StateValidated)})
 	case StateDisputed:
-		return fmt.Errorf("ticket %s is disputed", ticketID)
+		return fmt.Errorf("ticket %s is disputed: %w", ticketID,
+			&types.ErrInvalidState{TicketID: ticketID, FromState: string(ticket.State), ToState: string(StateValidated)})
 	default:
-		return fmt.Errorf("ticket %s cannot be validated (current state: %s)", ticketID, ticket.State)
+		return fmt.Errorf("ticket %s cannot be validated (current state: %s): %w", ticketID, ticket.State,
+			&types.ErrInvalidState{TicketID: ticketID, FromState: string(ticket.State), ToState: string(StateValidated)})
 	}
 
 	// Transition to VALIDATED
@@ -184,11 +191,12 @@ func (sm *StateMachine) ConsumeTicket(ticketID, validatorID string) error {
 
 	ticket, exists := sm.currentState[ticketID]
 	if !exists {
-		return fmt.Errorf("ticket %s not found", ticketID)
+		return &types.ErrTicketNotFound{TicketID: ticketID}
 	}
 
 	if ticket.State != StateValidated {
-		return fmt.Errorf("ticket %s is not validated (current state: %s)", ticketID, ticket.State)
+		return fmt.Errorf("ticket %s is not validated (current state: %s): %w", ticketID, ticket.State,
+			&types.ErrInvalidState{TicketID: ticketID, FromState: string(ticket.State), ToState: string(StateConsumed)})
 	}
 
 	// Transition to CONSUMED
@@ -235,12 +243,13 @@ func (sm *StateMachine) DisputeTicket(ticketID, validatorID string) error {
 
 	ticket, exists := sm.currentState[ticketID]
 	if !exists {
-		return fmt.Errorf("ticket %s not found", ticketID)
+		return &types.ErrTicketNotFound{TicketID: ticketID}
 	}
 
 	if ticket.State != StateValidated {
-		return fmt.Errorf("cannot dispute ticket %s in state %s: only a VALIDATED ticket can be disputed",
-			ticketID, ticket.State)
+		return fmt.Errorf("cannot dispute ticket %s in state %s: only a VALIDATED ticket can be disputed: %w",
+			ticketID, ticket.State,
+			&types.ErrInvalidState{TicketID: ticketID, FromState: string(ticket.State), ToState: string(StateDisputed)})
 	}
 
 	// Transition to DISPUTED
@@ -287,7 +296,7 @@ func (sm *StateMachine) GetTicket(ticketID string) (*Ticket, error) {
 
 	ticket, exists := sm.currentState[ticketID]
 	if !exists {
-		return nil, fmt.Errorf("ticket %s not found", ticketID)
+		return nil, &types.ErrTicketNotFound{TicketID: ticketID}
 	}
 
 	// Return a copy
@@ -461,54 +470,6 @@ func (sm *StateMachine) HasTicket(ticketID string) bool {
 	defer sm.mu.RUnlock()
 	_, exists := sm.currentState[ticketID]
 	return exists
-}
-
-// SyncTicket synchronizes a ticket from another node (bypassing consensus)
-// This is used when a node joins and needs to catch up with existing state
-func (sm *StateMachine) SyncTicket(ticketID, validatorID string, data []byte) error {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
-	// Check if ticket already exists
-	if _, exists := sm.currentState[ticketID]; exists {
-		return fmt.Errorf("ticket %s already exists", ticketID)
-	}
-
-	// Create ticket directly in validated state
-	ticket := &Ticket{
-		ID:          ticketID,
-		State:       StateValidated,
-		Data:        data,
-		ValidatorID: validatorID,
-		Timestamp:   time.Now().Unix(),
-		VectorClock: sm.vectorClock.Copy(),
-		Metadata:    make(map[string]string),
-	}
-
-	// Add synced flag to metadata
-	ticket.Metadata["synced"] = "true"
-	ticket.Metadata["synced_from"] = validatorID
-
-	// Store ticket
-	sm.currentState[ticketID] = ticket
-
-	// Record transition
-	sm.transitions = append(sm.transitions, StateTransition{
-		TicketID:    ticketID,
-		FromState:   StateIssued,
-		ToState:     StateValidated,
-		ValidatorID: validatorID,
-		Timestamp:   ticket.Timestamp,
-	})
-
-	// Notify handlers (but not publishers - this is already published elsewhere)
-	for _, handler := range sm.handlers {
-		if err := handler(ticket, StateIssued, StateValidated); err != nil {
-			return fmt.Errorf("handler error: %w", err)
-		}
-	}
-
-	return nil
 }
 
 // StateNotifier provides event-driven notifications for ticket state changes.
