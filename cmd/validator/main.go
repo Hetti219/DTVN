@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Hetti219/DTVN/internal/crypto"
+	"github.com/Hetti219/DTVN/internal/metrics"
 	"github.com/Hetti219/DTVN/pkg/api"
 	"github.com/Hetti219/DTVN/pkg/consensus"
 	"github.com/Hetti219/DTVN/pkg/gossip"
@@ -25,6 +26,19 @@ import (
 	"github.com/multiformats/go-multiaddr"
 	"google.golang.org/protobuf/proto"
 )
+
+// Build metadata injected via -ldflags by GoReleaser.
+var (
+	Version = "dev"
+	Commit  = "none"
+	Date    = "unknown"
+	BuiltBy = "unknown"
+)
+
+// VersionString returns the build version information.
+func VersionString() string {
+	return fmt.Sprintf("%s (commit %s, built %s by %s)", Version, Commit, Date, BuiltBy)
+}
 
 // jsonKeyNodeID is the JSON field name carrying the reporting node's id.
 const jsonKeyNodeID = "node_id"
@@ -92,6 +106,7 @@ type Config struct {
 	APIKey         string
 	Byzantine      []string
 	Debug          bool
+	EnableCORS     bool
 }
 
 func main() {
@@ -107,7 +122,14 @@ func main() {
 	apiKey := flag.String("api-key", "", "API key for authentication (or set DTVN_API_KEY env var)")
 	byzantine := flag.String("byzantine", "", "Comma-separated Byzantine behaviours for testing (equivocate,invalid-digest,fork)")
 	debug := flag.Bool("debug", false, "Enable test-only debug API endpoints")
+	enableCORS := flag.Bool("enable-cors", false, "Allow cross-origin requests to the API (wildcard origin)")
+	showVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(VersionString())
+		return
+	}
 
 	// Fall back to environment variable for API key
 	if *apiKey == "" {
@@ -126,6 +148,7 @@ func main() {
 		APIKey:      *apiKey,
 		Byzantine:   parseByzantineBehaviours(*byzantine),
 		Debug:       *debug,
+		EnableCORS:  *enableCORS,
 	}
 
 	// Parse bootstrap peers (comma-separated)
@@ -353,11 +376,14 @@ func NewValidatorNode(cfg *Config) (*ValidatorNode, error) {
 		cancel:        cancel,
 	}
 
+	// Register the Prometheus collectors before the API can be scraped.
+	metrics.RegisterMetrics()
+
 	// Initialize API server
 	apiServer, err := api.NewServer(ctx, &api.Config{
 		Address:    "0.0.0.0",
 		Port:       cfg.APIPort,
-		EnableCORS: true,
+		EnableCORS: cfg.EnableCORS,
 		APIKey:     cfg.APIKey,
 		Debug:      cfg.Debug,
 	}, node)
@@ -687,10 +713,19 @@ func (n *ValidatorNode) handleConsensusRequest(req *consensus.Request) error {
 	switch req.Operation {
 	case "VALIDATE":
 		err = n.stateMachine.ValidateTicket(req.TicketID, validatorID, req.Data)
+		if err == nil {
+			metrics.TicketsValidated.Inc()
+		}
 	case "CONSUME":
 		err = n.stateMachine.ConsumeTicket(req.TicketID, validatorID)
+		if err == nil {
+			metrics.TicketsConsumed.Inc()
+		}
 	case "DISPUTE":
 		err = n.stateMachine.DisputeTicket(req.TicketID, validatorID)
+		if err == nil {
+			metrics.TicketsDisputed.Inc()
+		}
 	}
 	if err != nil {
 		// Idempotent errors (ticket already in target state) are non-fatal:

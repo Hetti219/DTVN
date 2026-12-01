@@ -13,6 +13,19 @@ import (
 	"github.com/Hetti219/DTVN/pkg/supervisor"
 )
 
+// Build metadata injected via -ldflags by GoReleaser.
+var (
+	Version = "dev"
+	Commit  = "none"
+	Date    = "unknown"
+	BuiltBy = "unknown"
+)
+
+// VersionString returns the build version information.
+func VersionString() string {
+	return fmt.Sprintf("%s (commit %s, built %s by %s)", Version, Commit, Date, BuiltBy)
+}
+
 func main() {
 	// Parse command line flags
 	webPort := flag.Int("web-port", 8080, "Web interface port")
@@ -23,7 +36,13 @@ func main() {
 	staticDir := flag.String("static-dir", "", "Path to static files directory (auto-detected if empty)")
 	autoStart := flag.Int("auto-start", 0, "Auto-start this many nodes on startup (0 = disabled)")
 	apiKey := flag.String("api-key", "", "API key for authentication (or set DTVN_API_KEY env var)")
+	showVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(VersionString())
+		return
+	}
 
 	// Fall back to environment variable for API key
 	if *apiKey == "" {
@@ -83,9 +102,11 @@ func main() {
 	if *autoStart > 0 {
 		fmt.Printf("Auto-starting cluster with %d nodes...\n", *autoStart)
 		go func() {
-			// Wait a moment for server to start
+			// Wait a moment for the server and node manager to be ready.
 			time.Sleep(500 * time.Millisecond)
-			// Start cluster through internal API (we'd need to expose this)
+			if err := server.StartCluster(*autoStart); err != nil {
+				fmt.Printf("Supervisor: auto-start failed: %v\n", err)
+			}
 		}()
 	}
 
