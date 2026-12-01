@@ -95,18 +95,6 @@ func (mc *MessageCache) Get(msgID string) (*Message, bool) {
 	return nil, false
 }
 
-// GetDigests returns a list of all message IDs in the cache
-func (mc *MessageCache) GetDigests() []string {
-	mc.mu.RLock()
-	defer mc.mu.RUnlock()
-
-	digests := make([]string, 0, len(mc.cache))
-	for key := range mc.cache {
-		digests = append(digests, key)
-	}
-	return digests
-}
-
 // Size returns the number of messages in the cache
 func (mc *MessageCache) Size() int {
 	mc.mu.RLock()
